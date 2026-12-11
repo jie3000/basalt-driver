@@ -2,26 +2,33 @@
   "version": 2,
   "models": [
     {
-      "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
-      "gpu": "0",
+      "alias": "qwen4-35b-a3b",
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "max-context": 524288,
+      "max-running": 4,
       "kv": "int8",
-      "max-context": 131072,
-      "max-running": 16,
-      "reasoning-effort": "max",
-      "reasoning-budget-tokens": 24576,
-      "answer-room": 4096,
-      "thinking-max-codeblocks": 1,
-      "fit-max-tokens": true
+      "vision": "dynamic",
+      "prefill": "auto:32768",
+      "short-read": 0,
+      "temperature": 1.0,
+      "top-p": 0.95,
+      "top-k": 20,
+      "spec": 8
     }
   ],
   "engine": {
     "resident-experts": true,
-    "vram-reserve-mib": 700,
-    "conversation-cache-disk-mib": 32768
+    "vram-reserve-mib": 256,
+    "ram-reserve-mib": 4096,
+    "ple-io": "ram",
+    "adapt-every": 1,
+    "adapt-swaps": 256,
+    "prompt-cache": 6,
+    "conversation-cache-disk-mib": 32768,
+    "fit-max-tokens": true
   },
   "server": {
     "host": "127.0.0.1",
-    "port": 8080,
-    "more-samplers": true
+    "port": 8080
   }
 }

@@ -38,32 +38,45 @@ basalt-driver/
 {
   "version": 2,
   "models": [{
-    "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
-    "gpu": "0",
-    "kv": "int8",
-    "max-context": 131072,
+    "alias": "qwen4-35b-a3b",
+    "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+    "max-context": 524288,
     "max-running": 4,
-    "reasoning-effort": "max",
-    "reasoning-budget-tokens": 24576,
-    "answer-room": 4096,
-    "thinking-max-codeblocks": 1,
-    "fit-max-tokens": true
+    "kv": "int8",
+    "vision": "dynamic",
+    "prefill": "auto:32768",
+    "short-read": 0,
+    "temperature": 1.0,
+    "top-p": 0.95,
+    "top-k": 20,
+    "spec": 8
   }],
   "engine": {
     "resident-experts": true,
-    "vram-reserve-mib": 700,
-    "conversation-cache-disk-mib": 32768
+    "vram-reserve-mib": 256,
+    "ram-reserve-mib": 4096,
+    "ple-io": "ram",
+    "adapt-every": 1,
+    "adapt-swaps": 256,
+    "prompt-cache": 6,
+    "conversation-cache-disk-mib": 32768,
+    "fit-max-tokens": true
   },
-  "server": { "host": "127.0.0.1", "port": 8080, "more-samplers": true }
+  "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
+这份就是本仓库实测用的配置（Qwen4-35B-A3B NVFP4，Basalt 0.7.2，`examples/basalt_config.json`）。
+换成别的模型只需要改 `model` / `alias`；`--model` 要和 `alias` 对上。
+
 关键项：
 - `max-running` —— 并行采样的地基。默认 1 = 一次只跑一个请求；0.7.2 起默认值就是 1，**必须显式写**。
-- `thinking-max-codeblocks: 1` —— 思考阶段只准写 1 个代码块，逼模型把代码留在最终答案里。
-- `reasoning-budget-tokens` —— 思考预算，代码题别调太小。
+  driver 侧对应 `--concurrency`，两边对齐就不会有请求在服务端排队。
 - `kv: int8` + 大 `max-context` —— 24GB 卡上跑长上下文的组合。
-- `more-samplers: true`（server 段）—— 打开 `dynatemp / typical / top_a / xtc`，投票要的是多样性。
+- `fit-max-tokens: true` —— 让服务端按输出上限自动留 answer-room；
+  这样 driver **不用传 `--max-tokens`**（传了必须 ≥ 思考预算 + answer-room，否则思考会被静默砍掉）。
+- `spec` / `ple-io` / `resident-experts` —— 吞吐相关。做评测/投票时注意 `relaxed-drafting` /
+  `route-tail-skip` / `route-prior` 这类标注 "Changes output" 的开关会破坏候选可比性。
 
 ### 2. 写一个任务文件
 
@@ -89,6 +102,10 @@ basalt-driver/
 - `timeout` —— 测试超时秒数。
 - `mode` —— `"code"`（默认）/ `"reason"`（纯问答，不跑测试改用多数投票）/ `"repo"`（对着真实仓库改）。
 - `instruction` / `system` —— 可选，覆盖默认的输出格式要求。
+- `extra_instruction` —— 可选，**只加在采样轮**的附加要求（修复轮只盯着失败原因改）。
+  实测：Driver 的输出格式约束会压抑内容丰富度，用它把要求补回去。
+- `pass_regex` / `fail_regex` —— 可选，门禁判定标记（`fail` 优先）。判据输出不是 pytest 风格时，
+  用它代替「正则里数 passed/failed」，见下文第 6 条。
 
 ### 3. 跑
 
@@ -101,6 +118,15 @@ python best_of_n.py --task examples/task_add.json --n 8 --rounds 3 --repair-top 
 
 # 纯问答（多数投票）
 python best_of_n.py --task examples/task_math.json --n 12 --rounds 2
+
+# 本仓库实测用的那条：Qwen4-35B-A3B + Mario 单文件题 + 新参数
+# （--model 要和 basalt_config.json 里的 alias 对上）
+python best_of_n.py --task examples/task_mario_rich.json \
+  --base-url http://127.0.0.1:8080 --model qwen4-35b-a3b \
+  --n 4 --rounds 2 --repair-top 2 \
+  --reasoning-effort high --max-tokens 128000 \
+  --concurrency 2 --early-stop 2 --repair-always \
+  --out runs/mario-qwen4
 ```
 
 ## 输出
@@ -287,6 +313,11 @@ Flash-Next 那轮实测：4 份里 3 份首轮就通过，但 driver 坚持把�
 `--early-stop K` 改成**每路一回来就跑门禁**，累计通过数到 K 就不再发起新请求（已在飞的跑完）。
 默认 0 = 关闭，保持「采满 n 份再判」的旧口径，方便做同口径对比。
 
+**它管不到修复轮**：早停只停本轮内还没发出去的采样。修复轮是否继续由「本轮已有通过」+
+`--repair-always` 决定（修复轮只修**失败**候选，`--repair-top` 是上限）。
+所以 `--early-stop` 能省的上限是「本轮剩余还没发出的那几份」——`--concurrency 2`、`--n 4` 时最多 2 份，
+而且要求累计达标时确实还有没发出去的请求；否则省 0 份。
+
 两个实现细节（都是测试抓出来的）：
 
 - 就地评分必须放在**工作线程**里做并加锁。放主线程会有滞后——滞后就等于「已经达标了还是多发了一路」，
@@ -310,6 +341,15 @@ driver 的输出格式约束（单个代码块、代码块外不重复贴）很�
 
 Flash-Next 首轮 3 过 1 挂，driver 按默认逻辑直接停了，那 1 份没被修。
 加 `--repair-always` 后，即使首轮已有通过，也继续进修复轮把失败候选修一遍（提高通过数）。
+
+---
+
+## 实测结果
+
+- [`docs/results/FN-DRIVER2.md`](docs/results/FN-DRIVER2.md) —— Flash-Next 新参数那一轮
+  （`--early-stop 2` + `extra_instruction` + `--repair-always`）的同口径对比。
+  判据这轮改了两版（v1→v2→v3），报告里三张表都留着，没有偷换口径；
+  早停那轮**没有触发**，报告里写明了为什么、也写清了它管不到修复轮。
 
 ---
 
@@ -381,16 +421,37 @@ CI（`.github/workflows/tests.yml`）在 Windows 上跑的就是这三条，不�
 
 ## Mario 相关文件：判据脚本不随仓库分发
 
-`examples/task_mario.json`、`compare_mario.py`、`shot_mario.py/.js` 用到的四个判据脚本
-（`check_mario_html.py` / `mario-mechanics-generic.js` / `mario_botplay.js` / `mario_restart_test.js`）
-属于本机 Basalt 部署的一部分，**不在这个仓库里**。用环境变量指过去即可：
+`examples/task_mario.json`、`examples/task_mario_rich.json`、`compare_mario.py`、`shot_mario.py/.js`
+用到的四个判据脚本（`check_mario_html.py` / `mario-mechanics-generic.js` / `mario_botplay.js` /
+`mario_restart_test.js`）属于本机 Basalt 部署的一部分，**不在这个仓库里**。用环境变量指过去即可：
 
 ```bat
 set MARIO_JUDGE_DIR=<判据脚本所在目录>
 set NODE_PATH=<全局 node_modules 目录>
-python best_of_n.py --task examples/task_mario.json --n 4 --rounds 2 --repair-top 2
+python best_of_n.py --task examples/task_mario_rich.json --n 4 --rounds 2 --repair-top 2
 python compare_mario.py runs/mario-compare "driver-r1f1=runs/.../r1f1/mario.html"
 ```
+
+两个任务文件的题面与 10 条硬性要求**完全一致**，只差一条 `extra_instruction`：
+`task_mario.json` 是旧基线（无附加要求），`task_mario_rich.json` 是新参数那一轮。
+保留旧文件是为了让旧基线还能按原口径复现。
+
+### 自己写判据时踩过的三个坑
+
+实测里判据错了三次，每次都是「模型没问题、判据判失败」，直接让早停与修复轮整轮落空：
+
+1. **标题/选关状态名单漏词**：产物开机停在 `LEVEL_SELECT` / `SELECT`，判据以为已经在游戏里，
+   不按开始键 → 机制全判 0/3。
+2. **菜单只认数字键或鼠标**：Enter/Space 无效（屏幕自己写着「按 1/2/3 开始」），探针进不去。
+3. **金币存在字符瓦片网格里**（`grid[y][x] === 'o'`，没有金币数组也没有数值常量），按数组找金币的判据
+   永远报「找不到金币」。
+
+另外两条工程教训：
+
+- 浏览器判据的 `page.evaluate` / 键盘输入**默认没有超时**，游戏自己的死循环会把整批判据挂住。
+  每个调用都要设上限，并配一个整份产物的看门狗。
+- 「画面签名变了就算在玩」太松——菜单里一个闪烁光标就能骗过；改成量像素变化比例
+  （实测卡菜单约 1.3%，真实游玩 2%–100%，阈值取 2% 时余量偏窄）。
 
 `examples/task_real_repo*.json` 里的 `repo` 是相对路径（`./demo-repo`），在仓库根目录下运行即可。
 
