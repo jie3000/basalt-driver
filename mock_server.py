@@ -124,9 +124,53 @@ class StrictHandler(Handler):
         Handler.handle_request(self, req)
 
 
+ADD_GOOD = "def add(a, b):\n    return a + b\n"
+ADD_BAD = "def add(a, b):\n    return a - b\n"
+
+
+class AddHandler(Handler):
+    """给「实现 add(a, b)」这道题用的形状。
+
+    add   ：每次都给正确代码（验证早停：一份通过就不再发剩下的）
+    mixed ：按 seed 奇偶交替给对/错代码（验证「有通过也继续修」的 --repair-always）
+    """
+
+    mixed = False
+
+    def handle_request(self, req):
+        seed = int(req.get("seed") or 0)
+        body = ADD_BAD if (self.mixed and seed % 2) else ADD_GOOD
+        content = "思考过程省略。\n\n" + FENCE + "python solution.py\n" + body + FENCE + "\n"
+        self._send({
+            "id": "mock",
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content,
+                            "reasoning_content": "（mock reasoning）"},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 128,
+                "completion_tokens": 64,
+                "total_tokens": 192,
+                "completion_tokens_details": {"reasoning_tokens": 32},
+            },
+        })
+
+
+class MixedAddHandler(AddHandler):
+    mixed = True
+
+
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8199
     shape = sys.argv[2] if len(sys.argv) > 2 else "basalt"
-    handler = {"lmstudio": LMStudioHandler, "strict": StrictHandler}.get(shape, Handler)
+    handler = {
+        "lmstudio": LMStudioHandler,
+        "strict": StrictHandler,
+        "add": AddHandler,
+        "mixed": MixedAddHandler,
+    }.get(shape, Handler)
     print("mock server on %d shape=%s" % (port, shape), file=sys.stderr)
     ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()

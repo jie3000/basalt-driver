@@ -101,6 +101,10 @@ class Task:
     # 实测踩过坑：输出里写着 "0 failed" 却被当成失败，所以允许任务自己声明。
     pass_regex: str = ""
     fail_regex: str = ""
+    # 采样轮的附加要求（只加在采样轮，不加在修复轮——修复轮只该盯着失败原因改）。
+    # 实测依据：Driver 产出的 Mario 29~32 KB / 画布 63~202 色，而同一模型单次直出的版本
+    # 68.7 KB / 423 色；driver 的输出格式约束可能压抑了内容丰富度，需要一个钩子把要求补回去。
+    extra_instruction: str = ""
 
 
 @dataclass
@@ -156,6 +160,7 @@ class Candidate:
     finish_reason: str = ""
     elapsed: float = 0.0
     reused: bool = False  # True = 断点续跑时直接从 raw/ 记录复用，没有重新生成
+    scored: bool = False  # True = 已经跑过门禁（早停模式下会在生成途中就地评分）
     truncated: bool = False
     chat_error: str = ""
     files: Dict[str, str] = field(default_factory=dict)
@@ -1033,6 +1038,7 @@ def score_candidate(cand: Candidate, task: Task, run_dir: Path) -> None:
 
 def _finish_candidate(cand: Candidate, task: Task, run_dir: Path) -> Candidate:
     """抽代码 → 落盘 → 跑测试 → 打分（生成结果与续跑记录共用这一条路径）。"""
+    cand.scored = True
     if cand.chat_error:
         cand.test = TestResult(passed=False, exit_code=-1, output=cand.chat_error)
         cand.score = -1.0
@@ -1061,19 +1067,30 @@ def _run_generation(
     heartbeat: float,
     probe: Optional[Any],
     title: str,
+    should_start: Optional[Any] = None,
+    on_result: Optional[Any] = None,
 ) -> Dict[int, Candidate]:
     """并发跑一批生成任务，**每路一回来立刻落盘**。
 
     实测教训：Flash-Next 上一轮要跑 1 小时以上，而 driver 等 4 路全回来才写任何文件，
     中途被杀（后台任务 90 分钟上限）就一行产物都不剩。
+
+    should_start / on_result 是早停用的：on_result 在主线程里就地评分，
+    should_start 返回 False 之后，**还没发出去的**请求就不再发（已经在飞的让它跑完）。
     """
     out: Dict[int, Candidate] = {}
     if not jobs:
         return out
     workers = max(1, min(int(concurrency or len(jobs)), len(jobs)))
+    # on_result（就地评分）必须放在**工作线程里**做：放主线程会有滞后，
+    # 滞后就意味着「已经达标了却还是多发了一路」（早停测试第一次跑就抓到了这个）。
+    # 加锁保证同一时刻只有一个门禁在跑，避免多个浏览器门禁并发互相干扰。
+    result_lock = threading.Lock()
 
     def _one(job: Dict[str, Any]):
         if not budget.allow():
+            return job, None, None
+        if should_start is not None and not should_start():
             return job, None, None
         p = dict(job["params"])
         p["seed"] = job["seed"]
@@ -1087,6 +1104,9 @@ def _run_generation(
             save_record(run_dir, cand, job["fingerprint"])
         else:
             cand.chat_error = res.error
+        if on_result is not None:
+            with result_lock:
+                on_result(cand)
         return job, res, cand
 
     hb = Heartbeat(len(jobs), heartbeat, probe, title=title)
@@ -1096,7 +1116,8 @@ def _run_generation(
             for fut in as_completed(futures):
                 job, res, cand = fut.result()
                 if res is None or cand is None:
-                    print("[budget] %s 未生成（预算已用尽）" % job.get("label", "一路采样"), flush=True)
+                    print("[跳过] %s 未生成（预算用尽或已早停）" % job.get("label", "一路采样"),
+                          flush=True)
                     continue
                 hb.bump()
                 if res.ok:
@@ -1124,11 +1145,18 @@ def sample_round(
     heartbeat: float = 0.0,
     probe: Optional[Any] = None,
     resume: bool = False,
+    early_stop: int = 0,
 ) -> List[Candidate]:
-    """并发采 n 份候选，跑测试，打分。"""
+    """并发采 n 份候选，跑测试，打分。
+
+    early_stop > 0 时启用**就地评分 + 早停**：每路一回来就跑门禁，
+    累计通过数达标后不再发起新请求（已在飞的跑完）。默认 0 = 关闭，保持「采满 n 份再判」的旧口径。
+    """
     instruction = task.instruction or (
         REPO_INSTRUCTION if task.mode == "repo" else DEFAULT_INSTRUCTION.format(target=task.target)
     )
+    if task.extra_instruction:
+        instruction = instruction + "\n\n" + task.extra_instruction
     if task.mode == "repo":
         prompt = render_repo_context(task) + "\n\n### 问题\n" + task.prompt
     else:
@@ -1157,15 +1185,36 @@ def sample_round(
             "make": (lambda i=i, seed=seed: Candidate(idx=i, seed=seed, round=round_no)),
         })
 
+    should_start = None
+    on_result = None
+    if early_stop and task.mode != "reason":
+        state = {"passed": 0, "stopped": False}
+
+        def _on_result(cand: Candidate) -> None:
+            _finish_candidate(cand, task, run_dir)
+            if cand.test and cand.test.passed and not cand.test.skipped:
+                state["passed"] += 1
+                print("[早停] %s 通过（累计 %d/%d）" % (cand.label, state["passed"], early_stop),
+                      flush=True)
+                if state["passed"] >= early_stop:
+                    state["stopped"] = True
+                    print("[早停] 已达标，不再发起新的采样（已在飞的会跑完）", flush=True)
+
+        def _should_start() -> bool:
+            return not state["stopped"]
+
+        should_start, on_result = _should_start, _on_result
+
     generated = _run_generation(client, jobs, run_dir, budget, concurrency, heartbeat, probe,
-                                "第 %d 轮采样" % (round_no + 1))
+                                "第 %d 轮采样" % (round_no + 1),
+                                should_start=should_start, on_result=on_result)
 
     cands: List[Candidate] = []
     for i in range(n):
         cand = reused.get(i) or generated.get(i)
         if cand is None:
             continue
-        cands.append(_finish_candidate(cand, task, run_dir))
+        cands.append(cand if cand.scored else _finish_candidate(cand, task, run_dir))
     return cands
 
 
@@ -1323,6 +1372,8 @@ def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: ar
             "repair_top": getattr(args, "repair_top", 0),
             "concurrency": getattr(args, "concurrency", 0),
             "resume": bool(getattr(args, "resume", False)),
+            "early_stop": getattr(args, "early_stop", 0),
+            "repair_always": bool(getattr(args, "repair_always", False)),
             "heartbeat": getattr(args, "heartbeat", 0),
             "budget": getattr(args, "budget_snapshot", None),
         },
@@ -1460,6 +1511,7 @@ def load_task(
         repo=data.get("repo", "") or repo_override,
         pass_regex=data.get("pass_regex", ""),
         fail_regex=data.get("fail_regex", ""),
+        extra_instruction=data.get("extra_instruction", ""),
     )
     if task.mode == "repo":
         if not task.repo:
@@ -1702,6 +1754,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="生成期间的心跳间隔（秒），0 = 关")
     ap.add_argument("--no-engine-probe", action="store_true",
                     help="心跳里不读 Basalt 的 /api/logs 进度行")
+    ap.add_argument("--early-stop", type=int, default=0,
+                    help="就地评分 + 早停：累计通过数达到这个值就不再发起新采样（0 = 关，采满 n 份再判）。"
+                         "注意门禁会和生成并发抢资源，浏览器类门禁要留意假失败")
+    ap.add_argument("--repair-always", action="store_true",
+                    help="即使首轮已有通过候选，也仍然进修复轮把失败候选修一遍（提高通过数）")
     args = ap.parse_args(argv)
 
     if args.selftest:
@@ -1765,14 +1822,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("\n--- 第 %d/%d 轮：并发采样 %d 份 ---" % (r + 1, args.rounds, args.n))
         cands = sample_round(client, task, run_dir, r, args.n, args.seed_base + r * 1000, params,
                              concurrency=args.concurrency, budget=budget,
-                             heartbeat=args.heartbeat, probe=probe, resume=args.resume)
+                             heartbeat=args.heartbeat, probe=probe, resume=args.resume,
+                             early_stop=args.early_stop)
         all_cands.extend(cands)
         print_leaderboard(cands, task)
         write_report(run_dir, task, all_cands, args)  # 每轮落一次报告，被杀也不至于两手空空
 
         if task.mode != "reason" and any(c.test and c.test.passed for c in cands):
-            print("已有通过测试的候选，停止。")
-            break
+            if not args.repair_always:
+                print("已有通过测试的候选，停止。")
+                break
+            print("已有通过测试的候选，但 --repair-always：继续把失败候选修一遍。")
         if budget.tripped:
             print("预算已用尽（%s），不再进入修复轮。" % budget.tripped)
             break

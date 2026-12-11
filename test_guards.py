@@ -283,9 +283,9 @@ def _mock_task(tmp):
     return p
 
 
-def _with_mock(port, fn):
+def _with_mock(port, fn, shape="basalt"):
     srv = subprocess.Popen(
-        [sys.executable, str(BASE / "mock_server.py"), str(port), "basalt"],
+        [sys.executable, str(BASE / "mock_server.py"), str(port), shape],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
@@ -299,10 +299,10 @@ def _with_mock(port, fn):
             srv.kill()
 
 
-def _driver(extra, task_path, out):
+def _driver(extra, task_path, out, port=8198):
     return subprocess.run(
         [sys.executable, str(BASE / "best_of_n.py"), "--task", str(task_path),
-         "--base-url", "http://127.0.0.1:8198", "--out", str(out),
+         "--base-url", "http://127.0.0.1:%d" % port, "--out", str(out),
          "--heartbeat", "0", "--no-engine-probe"] + extra,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
     )
@@ -362,6 +362,62 @@ def t_rejudge_builtin():
     check("--rejudge 不发任何生成请求", c1 == 1 and c2 == c1, "c1=%s c2=%s" % (c1, c2))
 
 
+def t_extra_instruction():
+    """任务里的 extra_instruction 必须进采样轮的提示（不进修复轮）。"""
+    seen = {}
+
+    class C(B.BasaltClient):
+        def chat(self, messages, **params):
+            seen["text"] = " ".join(m.get("content", "") for m in messages)
+            return B.ChatResult(content="```python solution.py\nx = 1\n```",
+                                finish_reason="stop", completion_tokens=1, elapsed=0.01)
+
+    tmp = Path(tempfile.mkdtemp(prefix="bon-extra-"))
+    task = B.make_selftest_task()
+    task.extra_instruction = "附加要求：画面尽量丰富，多加几种敌人"
+    B.sample_round(C(), task, tmp, 0, 1, 1000, {})
+    check("extra_instruction 进入采样轮提示", "画面尽量丰富" in seen.get("text", ""),
+          seen.get("text", "")[-200:])
+
+
+def t_early_stop():
+    """早停：一份通过之后就不再发起新的采样（mock 的 add 形状每次都给正确代码）。"""
+    tmp = Path(tempfile.mkdtemp(prefix="bon-early-"))
+    task_path = _mock_task(tmp)
+    out = tmp / "runs"
+
+    def body():
+        p = _driver(["--n", "4", "--rounds", "1", "--concurrency", "1",
+                     "--early-stop", "1"], task_path, out)
+        return p, _mock_count(8198), sorted(x.name for x in (out / "raw").glob("*.json"))
+
+    p, count, raw = _with_mock(8198, body, shape="add")
+    check("早停：达标后不再发新请求", count == 1 and raw == ["r0c0.json"],
+          "count=%s raw=%s\n%s" % (count, raw, p.stdout[-500:]))
+    check("早停有提示", "早停" in p.stdout, p.stdout[-300:])
+    check("早停后仍然有通过候选（退出码 0）", p.returncode == 0, "rc=%s" % p.returncode)
+
+
+def t_repair_always():
+    """--repair-always：首轮已有通过也继续修失败候选（mock 的 mixed 形状按 seed 奇偶给对/错）。"""
+    tmp = Path(tempfile.mkdtemp(prefix="bon-repalways-"))
+    task_path = _mock_task(tmp)
+
+    def body():
+        p1 = _driver(["--n", "2", "--rounds", "2", "--concurrency", "1"], task_path, tmp / "a")
+        c1 = _mock_count(8198)
+        p2 = _driver(["--n", "2", "--rounds", "2", "--concurrency", "1", "--repair-always"],
+                     task_path, tmp / "b")
+        c2 = _mock_count(8198)
+        return p1, p2, c1, c2
+
+    p1, p2, c1, c2 = _with_mock(8198, body, shape="mixed")
+    # 采样 2 份：seed 1000（对）/ 1001（错）→ 默认在首轮就停；加 flag 后多一次修复请求。
+    # 注意 mock 的计数器是累计的，两次跑共用一个服务端，所以看增量。
+    check("默认：首轮有通过就停", c1 == 2, "c1=%s\n%s" % (c1, p1.stdout[-400:]))
+    check("--repair-always：继续修失败候选", c2 - c1 == 3, "c1=%s c2=%s\n%s" % (c1, c2, p2.stdout[-600:]))
+
+
 def main() -> int:
     for fn in [
         t_extract_final_answer, t_extract_code_truncated, t_answer_key, t_answer_key_latex_frac,
@@ -373,6 +429,7 @@ def main() -> int:
         t_exit_code_when_all_fail,
         t_summarize_keeps_tail, t_pass_fail_regex,
         t_resume_no_new_requests, t_budget_stops_new_samples, t_rejudge_builtin,
+        t_extra_instruction, t_early_stop, t_repair_always,
     ]:
         try:
             fn()
