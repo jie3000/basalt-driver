@@ -18,6 +18,12 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import best_of_n as B  # noqa: E402
 
+try:  # 控制台不是 UTF-8 时（比如 CI 的 cp1252）print 中文会炸
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 
 def main() -> int:
     run_dir = Path(sys.argv[1])

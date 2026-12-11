@@ -29,6 +29,12 @@ from pathlib import Path
 DEPLOY = os.environ.get("MARIO_JUDGE_DIR", "judges")
 NODE_PATH = os.environ.get("NODE_PATH", "")
 
+try:  # 控制台不是 UTF-8 时（比如 CI 的 cp1252）print 中文会炸
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 
 def run(cmd, timeout=600, cwd=None):
     env = dict(os.environ)

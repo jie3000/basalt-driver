@@ -15,6 +15,12 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 PORT = 8198
 
+try:  # CI 机器的控制台默认是 cp1252，直接 print 中文会 UnicodeEncodeError
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 BROKEN = 'def add(a, b):\n    """Return the sum of a and b."""\n    return a - b\n'
 
 

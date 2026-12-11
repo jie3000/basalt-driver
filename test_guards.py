@@ -12,6 +12,12 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import best_of_n as B  # noqa: E402
 
+try:  # CI 机器的控制台默认是 cp1252，直接 print 中文会 UnicodeEncodeError
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 FAILS = []
 
 
