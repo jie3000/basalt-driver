@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # 两个测试都不需要模型、不需要显卡：假服务端 + 真测试命令。
+  # 判据里有 .cmd 门禁（t_zero_counts_not_failure / t_pass_fail_regex），所以只在 Windows 上跑。
+  guards:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 守卫回归
+        run: python test_guards.py
+      - name: repo 模式端到端
+        run: python test_repo_mode.py
+      - name: 自检（假模型 + 真测试）
+        run: python best_of_n.py --selftest --out runs/ci-selftest

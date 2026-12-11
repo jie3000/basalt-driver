@@ -1,0 +1,8 @@
+{
+  "mode": "repo",
+  "repo": "./demo-repo2",
+  "prompt": "src/words.py 里的 count_words 统计单词数有 bug：它把标点符号也当成了词的一部分。请修好它，让它只统计由字母或数字组成的单词。",
+  "target": "src/words.py",
+  "test_cmd": "\"{python}\" tests/test_words.py",
+  "timeout": 60
+}

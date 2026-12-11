@@ -1,0 +1,10 @@
+{
+  "prompt": "实现函数 `solve(n)`：返回 1 到 n 的和。要求处理 n <= 0 时返回 0。",
+  "target": "solution.py",
+  "files": {
+    "solution.py": "",
+    "test_solution.py": "from solution import solve\nassert solve(5) == 15\nassert solve(1) == 1\nassert solve(0) == 0\nassert solve(-3) == 0\nassert solve(100) == 5050\nprint('6 tests passed')\n"
+  },
+  "test_cmd": "{python} test_solution.py",
+  "timeout": 120
+}

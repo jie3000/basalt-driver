@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 131072,
+      "max-running": 16,
+      "reasoning-effort": "max",
+      "reasoning-budget-tokens": 24576,
+      "answer-room": 4096,
+      "thinking-max-codeblocks": 1,
+      "fit-max-tokens": true
+    }
+  ],
+  "engine": {
+    "resident-experts": true,
+    "vram-reserve-mib": 700,
+    "conversation-cache-disk-mib": 32768
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "more-samplers": true
+  }
+}

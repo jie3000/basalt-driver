@@ -1,0 +1,366 @@
+# basalt-driver — Basalt 本地模型的「并发采样 → 跑测试 → 排序 → 拿失败回灌修」
+
+[![tests](https://github.com/jie3000/basalt-driver/actions/workflows/tests.yml/badge.svg)](https://github.com/jie3000/basalt-driver/actions/workflows/tests.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)
+
+配套的方案：Basalt 还没有 loop 适配器时，用**外部工具当 gate**——
+测试当客观裁判、独立采样投票、拿失败输出回灌生成修复补丁。
+
+一句话：**同一个题面并发采 N 份 → 用测试当裁判排序 → 把失败输出喂回去让它自己修**，
+全程不共享对话历史，避免模型在自己上一版答案上打转。
+
+---
+零依赖：只用 Python 标准库（3.9+）。Windows / Linux / macOS 都行。
+---
+
+## 目录结构
+
+```
+basalt-driver/
+├── best_of_n.py          # 主程序：采样 → 测试 → 排序 → 修复轮 → 报告
+├── rejudge.py            # 只重判已落盘候选（薄封装，等价于 --rejudge）
+├── mock_server.py        # 假 OpenAI 兼容服务端（没模型也能验证 driver）
+├── test_guards.py        # 守卫回归（不需要模型/显卡）
+├── test_repo_mode.py     # repo 模式端到端
+├── compare_mario.py      # 用同一套判据给多个 Mario 产物打分
+├── shot_mario.py / .js   # 给产物截图，肉眼比质量
+├── examples/             # 任务 JSON 与一份 Basalt 启动配置
+├── demo-repo/ demo-repo2/# repo 模式的两个最小演示仓库（故意带 bug）
+└── .github/workflows/    # CI：跑两个不依赖模型的测试
+```
+
+## 快速开始
+
+### 1. 起 Basalt
+
+```json
+{
+  "version": 2,
+  "models": [{
+    "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+    "gpu": "0",
+    "kv": "int8",
+    "max-context": 131072,
+    "max-running": 4,
+    "reasoning-effort": "max",
+    "reasoning-budget-tokens": 24576,
+    "answer-room": 4096,
+    "thinking-max-codeblocks": 1,
+    "fit-max-tokens": true
+  }],
+  "engine": {
+    "resident-experts": true,
+    "vram-reserve-mib": 700,
+    "conversation-cache-disk-mib": 32768
+  },
+  "server": { "host": "127.0.0.1", "port": 8080, "more-samplers": true }
+}
+```
+
+关键项：
+- `max-running` —— 并行采样的地基。默认 1 = 一次只跑一个请求；0.7.2 起默认值就是 1，**必须显式写**。
+- `thinking-max-codeblocks: 1` —— 思考阶段只准写 1 个代码块，逼模型把代码留在最终答案里。
+- `reasoning-budget-tokens` —— 思考预算，代码题别调太小。
+- `kv: int8` + 大 `max-context` —— 24GB 卡上跑长上下文的组合。
+- `more-samplers: true`（server 段）—— 打开 `dynatemp / typical / top_a / xtc`，投票要的是多样性。
+
+### 2. 写一个任务文件
+
+```json
+{
+  "prompt": "实现函数 solve(n)：返回 1 到 n 的和，n <= 0 返回 0。",
+  "target": "solution.py",
+  "files": {
+    "solution.py": "",
+    "test_solution.py": "from solution import solve\nassert solve(5) == 15\n..."
+  },
+  "test_cmd": "{python} test_solution.py",
+  "timeout": 120
+}
+```
+
+- `prompt` —— 题目（会原样发给模型）。
+- `files` —— 每个候选都会在独立目录里落盘这一整套文件。
+- `target` —— 模型要写的主文件；抽取代码时优先找语言标记里带这个文件名的代码块。
+- `test_cmd` —— 在候选目录里执行的命令；exit 0 = 通过。pytest 也认（能解析 passed/failed 数）。
+  `{python}` 会展开成当前解释器的绝对路径（macOS 没有 `python`、Windows cmd 常常只有 `py -3`）；
+  如果它已经被引号包住，driver 不会再加一层引号。
+- `timeout` —— 测试超时秒数。
+- `mode` —— `"code"`（默认）/ `"reason"`（纯问答，不跑测试改用多数投票）/ `"repo"`（对着真实仓库改）。
+- `instruction` / `system` —— 可选，覆盖默认的输出格式要求。
+
+### 3. 跑
+
+```bash
+# 先自检（不需要模型、不需要服务器）
+python best_of_n.py --selftest
+
+# 正式跑（代码题：跑测试 → 排序 → 回灌修复）
+python best_of_n.py --task examples/task_add.json --n 8 --rounds 3 --repair-top 2
+
+# 纯问答（多数投票）
+python best_of_n.py --task examples/task_math.json --n 12 --rounds 2
+```
+
+## 输出
+
+```
+runs/20261211-213000/
+├── report.md          # 排行榜（人看）
+├── report.json        # 每个候选的分数/耗时/token/失败输出尾部/是否被截断
+├── raw/               # 每路生成结果**一回来就落盘**（断点续跑靠它）
+│   ├── r0c0.json
+│   └── r1f0.json
+├── backup/            # 只有 --apply-to-repo 写回时才有：被覆盖的原文件
+└── candidates/
+    ├── r0c0/          # 采样轮候选：solution.py + 测试文件
+    ├── r0c1/
+    └── r1f0/          # 修复轮候选（f = fix，与采样轮的 c 区分）
+```
+
+## 设计要点
+
+1. **每路采样独立请求**，不共享对话历史 —— 同一会话里追问会锚定，模型倾向于在已有答案上修饰而不是推翻重来。
+2. **测试是唯一裁判**：先按通过率排序，不看模型自己的信心。
+3. **修复轮开新请求**：只喂「题目 + 当前代码 + 失败输出」，不喂之前的对话；repo 模式还会带上仓库上下文。
+4. **每路不同 seed + 温度**：保证候选之间有真多样性，否则投票没意义。修复轮的 seed 落在独立区间，不会和下一轮采样撞车。
+
+## 常用参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--n` | 8 | 每轮并发采样数 |
+| `--rounds` | 2 | 采样轮数（每轮独立重采 + 修复） |
+| `--repair-top` | 2 | 每轮拿去修复的失败候选数 |
+| `--temperature` | 0.8 | 采样温度 |
+| `--top-p` | 0.95 | |
+| `--max-tokens` | 不传 | 单次生成上限。**默认不传**，由服务端决定；传了必须 ≥ 思考预算 + answer-room，否则思考会被静默砍掉 |
+| `--reasoning-effort` | 服务端默认 | 覆盖 per-request：none/low/medium/high/xhigh/max |
+| `--seed-base` | 1000 | seed 基数 |
+| `--base-url` | http://127.0.0.1:8080 | Basalt 地址 |
+| `--model` | 服务端默认 | 模型名 |
+| `--api-key` | 无 | 服务端设了 api-key 时用 |
+| `--out` | runs/<时间戳> | 输出目录 |
+| `--repo` | 无 | repo 模式：仓库根目录 |
+| `--repo-max-files` | 40 | repo 模式：最多塞多少个文件进上下文 |
+| `--repo-copy-skip` | 空 | repo 模式复制副本时额外跳过的目录（逗号分隔） |
+| `--keep-candidates` | 3 | repo 模式保留前 N 个候选目录，其余删掉（0 = 全留） |
+| `--apply-to-repo` | 关 | 把通过的候选写回真实仓库（默认只留副本） |
+| `--allow-untested` | 关 | repo 模式没有 `test_cmd` 时也允许写回（默认直接拒绝） |
+| `--no-backup` | 关 | 写回仓库前不备份原文件 |
+| `--concurrency` | 0（全并发） | 同时在飞的请求数上限；引擎 `max-running` 小于 `--n` 时设成一样 |
+| `--resume` | 关 | 断点续跑：`raw/<标签>.json` 已有的生成结果直接复用，不重新请求 |
+| `--rejudge` | 关 | 只重判 `--out` 里已落盘的候选（不重新生成），写 `rejudge.json` / `rejudge.md` |
+| `--max-total-tokens` | 0（不限） | completion token 总预算，超了不再发起新采样 |
+| `--time-budget` | 0（不限） | 墙钟预算（秒），超了不再发起新采样 |
+| `--heartbeat` | 60 | 生成期间的心跳间隔（秒），0 = 关 |
+| `--no-engine-probe` | 关 | 心跳里不读 Basalt 的 `/api/logs` 进度行 |
+
+退出码：code / repo 模式有候选真正通过测试 → 0；reason 模式投出了答案 → 0；否则 1（可以直接进 CI）。
+
+## 三种模式
+
+| mode | 场景 | 裁判 | 产物 |
+|---|---|---|---|
+| `code` | 单文件/多文件代码题 | 跑 `test_cmd` | 候选代码 + 排行榜 |
+| `reason` | 纯问答（数学、概念） | 多数投票 | 投票答案 + 排行榜 |
+| `repo` | 真实代码仓库 | 在**仓库副本**里跑测试 | 改过的文件 + diff |
+
+---
+
+## repo 模式：对着真实仓库改代码
+
+任务 JSON 里加 `"mode": "repo"` 和 `"repo"`（或用 `--repo` 指定）：
+
+```json
+{
+  "mode": "repo",
+  "repo": "C:/work/myproject",
+  "prompt": "src/calc.py 里的 add 函数把两个数相加却返回了差，请修好它。",
+  "target": "src/calc.py",
+  "test_cmd": "{python} -m pytest -q tests/",
+  "timeout": 300
+}
+```
+
+跑法：
+
+```bash
+python best_of_n.py --task examples/task_repo.json --n 6 --rounds 3 --apply-to-repo
+```
+
+它做的事：
+
+1. **挑上下文**：扫仓库（跳过 `.git` / `node_modules` / `__pycache__` 等目录，跳过二进制和超大文件），
+   按「题面提到的 > 测试命令提到的 > 新近度」排序，最多取 `--repo-max-files` 个文件。
+2. **模型改文件**：要求模型对每个改动的文件输出一个**带仓库内相对路径的完整代码块**（语言标记后写路径，
+   例如 `python src/calc.py`），driver 只接受白名单里的路径，防止模型凭空造文件。
+3. **在副本里测**：把仓库复制到 `runs/<id>/candidates/rXcY/repo`，套用改动后在里面跑测试。
+   **你的原仓库在这个阶段完全不被碰。** 副本只跳版本库和缓存目录（`build` / `out` / `vendor` 这类
+   如果被测试命令依赖，跳掉会在副本里假失败）；要额外跳用 `--repo-copy-skip`。
+4. **出 diff**：报告里给 unified diff；加 `--apply-to-repo` 才会把通过测试的改动写回原仓库，
+   写之前把原文件备份到 `runs/<id>/backup/`。
+
+安全边界：
+
+- 跑测试 = 在你本机执行模型写的代码。只在信任的仓库里用。
+- 默认不写回原仓库；写回也只写「模型实际改过且与原文不同」的文件。
+- **没有 `test_cmd` 时拒绝写回**（要写回得显式加 `--allow-untested`）——否则等于把没跑过测试的改动直接落盘。
+- 所有路径（任务里的 `target`、模型输出的文件路径）都会先规范化并断言落在仓库根内，
+  `../` 之类的越界路径会被拒绝而不是写到仓库外。
+
+仓库里带了两个最小演示仓库：`demo-repo`（两个函数都有 bug）和 `demo-repo2`（题面没写全、
+必须靠测试反推，用来逼出修复轮），对应任务 `examples/task_real_repo.json` / `task_real_repo2.json`。
+
+---
+
+## 喂给修复轮的不是整段 stdout
+
+修复轮只喂**压缩过的最小失败集**（`summarize_failures()`）：
+
+- pytest：抓 `FAILED` 行 + 每个失败用例的断言片段
+- unittest：抓 `FAIL:` / `ERROR:` 块
+- 都认不出来才退回输出尾部
+- **永远再附一段原始输出尾部（12 行）**：本机 Mario 门禁把真正的原因
+  （`---- MISSING REQUIREMENTS ----` 那几行）放在输出最末尾，只抓 `FAILED` 行会把它整个吃掉，
+  修复轮就会瞎修。
+
+实测一段 868 字符的 pytest 输出压到 417 字符：留下 3 个失败用例的名字和断言原因，
+去掉进度噪声和 summary 段。失败信息越准，回灌时模型越不容易改错地方。
+
+---
+
+## 本机实测逼出来的运行期能力
+
+这一节每一条都对应一次真机翻车，不是预防性设计。
+
+### 1. 每路一回来就落盘 + `--resume` 断点续跑
+
+Flash-Next NVFP4（98.8 GB 包跑在 24 GB 卡上，专家走 PCIe，单槽只有 ~50 t/s）那一轮，
+一份采样要 20~40 分钟，整轮超过 1 小时。旧版 driver 等 4 路**全回来**才写任何文件，
+中途被后台任务的 90 分钟上限杀掉，`candidates/` 是空的，烧掉的 token 一行都没留下。
+
+现在：每路在**工作线程里**一返回就写 `raw/<标签>.json`（内容、思考、usage、finish_reason），
+主流程任何时刻被杀都能续。`--resume` 会按「题面 + 指令 + 参数 + seed + 修复轮父候选」的指纹
+匹配旧记录，指纹对不上就自动重跑，不会串口径。
+
+### 2. 心跳 + ETA
+
+同一轮里 driver 20~40 分钟**一行输出都没有**，只能去翻引擎日志确认它还活着。
+现在固定间隔打印「已完成 k/n | 已用 x 分钟 | ETA」，并且在 Basalt 上顺带把 `/api/logs`
+最后一行 live 进度（`s1 tg=13812/128000 53.0t/s`）带上——纯 GET，不占推理槽。
+
+### 3. `--concurrency`：别让请求在服务端排队
+
+引擎 `max-running: 2` 而 `--n 4` 时，4 路全发过去会在服务端排队；一旦 driver 被杀，
+在飞的请求还占着槽，新进程只能干等。`--concurrency 2` 让 driver 自己按槽位发。
+
+### 4. `--max-total-tokens` / `--time-budget`
+
+Qwen4 那轮 Mario：10 次生成共 628,359 completion token，真正采用的优胜候选只用 17k / 27k。
+预算超了之后**不再发起**新采样（已经在跑的让它跑完，不做半路掐断），修复轮也不会再进。
+
+### 5. `--rejudge`：判分逻辑改了不用重新生成
+
+判分逻辑修好之后（`0 failed` 被当成失败那个 bug），已生成的 10 个候选全部要重判。
+现在内置：`python best_of_n.py --task <任务> --out <运行目录> --rejudge`，
+产出 `rejudge.json` / `rejudge.md`，不发任何生成请求。
+
+### 6. `pass_regex` / `fail_regex`：门禁判定不再靠猜
+
+任务 JSON 里可以声明权威标记（`fail` 优先）：
+
+```json
+{ "test_cmd": "mario_test.cmd", "pass_regex": "ALL CHECKS PASSED", "fail_regex": "CHECKS FAILED" }
+```
+
+命中就按标记判，不再去正则里数 `passed` / `failed`。
+
+---
+
+## 平台与后端兼容
+
+driver 只用 Python 标准库，没有编译依赖，x86_64 和 ARM 都能直接跑。
+跑测试依赖的是 `test_cmd`，不是 driver 本身。
+
+### 跨平台
+
+- `test_cmd` 里用 `{python}` 占位符，driver 会展开成当前解释器的绝对路径（已加引号时不重复加）。
+- 仓库副本复制后会自动把只读文件改成可写（CI 检出的仓库常见），符号链接跳过。
+- 候选目录在复用 `--out` 时会先清空，避免上一轮的残留文件污染新候选的测试。
+
+### 服务端形状
+
+| 形状 | 特点 | 结果 |
+|---|---|---|
+| basalt | `content` 与 `reasoning_content` 分离 | 真机实测正常 |
+| lmstudio | 思考写进 `content` 的 `<think>` 里，不返回 `reasoning_content` | mock 验证正常 |
+| strict | 只认 OpenAI 基础字段，未知字段直接 400 | 自动摘掉 `reasoning_effort` / `seed` 重试后正常 |
+
+降级重试逻辑：遇到 400/422 时先摘 `reasoning_effort`，再摘 `seed`，然后重试。
+另外 429 / 5xx / 连接失败会按指数退避重试最多 3 次，单次抖动不会再废掉一路候选。
+
+**没验证的部分**：LM Studio / llama.cpp 这类后端只在 mock 上验过形状，没有在真机上端到端跑过。
+
+---
+
+## 注意事项
+
+- **不要给 `--max-tokens` 随便设小值**：Basalt 会按输出上限给答案留房间（answer-room），
+  思考预算 = 上限 − answer-room。旧默认值 8192 会把 24576 的思考预算砍到约 4090，`reasoning-effort: max` 名存实亡。
+  现在默认不传，服务端自己决定（实测 Qwen4-35B-A3B 给了 393,037 token 思考预算）。
+- **回复被截断会明确标记**：`finish_reason == "length"` 的候选在报告里 `truncated: true`，
+  围栏没闭合时会退回「最后一个围栏之后的内容」而不是静默当成空代码。
+- **并发别超 `max-running`**：driver 会并发发 `--n` 路，服务端排队的部分不会报错，只是变慢；
+  用 `--concurrency` 把它对齐到引擎槽位，被杀时也不会留下占槽的孤儿请求。
+- **做评测/投票时关掉改变输出的开关**：`relaxed-drafting` / `route-tail-skip` / `route-prior` 在 Basalt 文档里明确标注 "Changes output"，会破坏候选之间的可比性。
+- **代码抽取依赖围栏**：默认要求模型输出一个带目标文件名的代码块；如果你的模型习惯裸贴代码，driver 会退化成「整段文本当代码」。
+- **跑生成的代码 = 在你本机执行模型输出**：只在你信任的目录里跑。driver 已经带超时和独立工作目录，但不做沙箱隔离。
+- **reason 模式的投票键**：优先取 `\boxed{}`，其次末尾数值/分数，最后才是整段归一化文本——
+  整段文本做键会让「措辞不同但答案相同」的两条永远合并不了。
+
+## 没有模型也能先验证一遍
+
+仓库里带了一个假服务端（只用标准库），用来验证 driver 的网络层、解析、代码抽取和修复轮：
+
+```bash
+python mock_server.py 8199 &
+python best_of_n.py --task examples/task_add.json --base-url http://127.0.0.1:8199 --n 3 --rounds 2 --out runs/mocktest
+```
+
+## 自测脚本
+
+三个不依赖模型的验证：
+
+```bash
+python best_of_n.py --selftest   # 假模型 + 真测试，走完采样→修复全流程
+python test_guards.py            # 守卫回归 31 项：越界、未测试写回、截断、token 计、退出码、
+                                 # 零失败判定、失败摘要尾部、pass/fail 标记、续跑、预算、内置重判
+python test_repo_mode.py         # repo 模式端到端：临时仓库 + 假服务端，验证写回/备份/原仓库不被污染
+```
+
+CI（`.github/workflows/tests.yml`）在 Windows 上跑的就是这三条，不需要模型和显卡。
+
+---
+
+## Mario 相关文件：判据脚本不随仓库分发
+
+`examples/task_mario.json`、`compare_mario.py`、`shot_mario.py/.js` 用到的四个判据脚本
+（`check_mario_html.py` / `mario-mechanics-generic.js` / `mario_botplay.js` / `mario_restart_test.js`）
+属于本机 Basalt 部署的一部分，**不在这个仓库里**。用环境变量指过去即可：
+
+```bat
+set MARIO_JUDGE_DIR=<判据脚本所在目录>
+set NODE_PATH=<全局 node_modules 目录>
+python best_of_n.py --task examples/task_mario.json --n 4 --rounds 2 --repair-top 2
+python compare_mario.py runs/mario-compare "driver-r1f1=runs/.../r1f1/mario.html"
+```
+
+`examples/task_real_repo*.json` 里的 `repo` 是相对路径（`./demo-repo`），在仓库根目录下运行即可。
+
+---
+
+## 许可证
+
+[MIT](LICENSE) © Jim

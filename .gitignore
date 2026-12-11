@@ -1,0 +1,33 @@
+# 运行产物（候选、报告、raw 记录、备份）——永远不要提交
+runs/
+raw/
+backup/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 判据脚本在候选目录里留下的副产物
+*.instr.html
+*.restart-instr.html
+*.check.json
+*.mech.json
+*.bot.json
+*.restart.json
+_static.txt
+_missing.txt
+
+# 截图 / 临时文件
+*.png
+*.json.tmp
+_cmp_chk*.js
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+node_modules/

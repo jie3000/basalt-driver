@@ -1,0 +1,9 @@
+{
+  "prompt": "实现函数 top_k_frequent(nums, k)：返回列表 nums 中出现次数最多的 k 个元素，按出现次数降序排列；出现次数相同的按数值升序排列。k 大于不同元素的个数时，返回全部不同元素（按同样的排序规则）。输入可能为空列表。",
+  "target": "solution.py",
+  "files": {
+    "test_solution.py": "from solution import top_k_frequent\n\n\ndef check(got, want, msg):\n    assert got == want, '%s: got %r, want %r' % (msg, got, want)\n\n\ncheck(top_k_frequent([1, 1, 1, 2, 2, 3], 2), [1, 2], 'case1 basic')\ncheck(top_k_frequent([1], 1), [1], 'case2 single')\ncheck(top_k_frequent([4, 4, 3, 3, 2], 2), [3, 4], 'case3 tie by value asc')\ncheck(top_k_frequent([5, 5, 5, 1, 1, 2], 10), [5, 1, 2], 'case4 k too big')\ncheck(top_k_frequent([], 3), [], 'case5 empty')\ncheck(top_k_frequent([-1, -1, 2, 2, 2, -3], 2), [2, -1], 'case6 negatives')\nprint('6 tests passed')\n"
+  },
+  "test_cmd": "\"{python}\" test_solution.py",
+  "timeout": 60
+}

@@ -1,0 +1,8 @@
+{
+  "mode": "repo",
+  "repo": "./demo-repo",
+  "prompt": "src/textutil.py 里的 slugify 和 count_words 都有 bug，导致 tests/test_textutil.py 失败。slugify 应把文本转成 URL 友好的 slug：全部转小写；空白和下划线都换成连字符；连续的连字符合并成一个；去掉所有既不是字母数字也不是连字符的字符；去掉首尾的连字符。count_words 应按任意空白切分并忽略空串（'a b  c' 是 3 个词）。请修好这两个函数。",
+  "target": "src/textutil.py",
+  "test_cmd": "\"{python}\" tests/test_textutil.py",
+  "timeout": 60
+}

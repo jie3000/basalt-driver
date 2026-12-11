@@ -1,0 +1,11 @@
+{
+  "prompt": "请写一个完整的单文件 HTML5 平台跳跃游戏（马里奥风格），直接输出可运行的完整代码。\n\n硬性要求：\n1. 单文件：所有 HTML/CSS/JS 内联，不引用任何外部资源（无 CDN、无图片文件、无字体文件）。\n2. Canvas 2D 渲染，像素风格，用代码绘制所有图形（矩形/路径即可）。\n3. 主角：左右移动、跳跃。跳跃要有土狼时间（coyote time）和跳跃缓冲（jump buffer）。\n4. 至少 3 个关卡或场景，关卡切换有明确反馈。\n5. 敌人：至少 2 种，有巡逻 AI，主角从上方踩踏可消灭，侧面接触扣血。\n6. 金币收集与计分，HUD 显示分数、生命、当前关卡。\n7. 生命值机制：受伤扣生命，生命归零显示游戏结束与重开按钮。\n8. 键盘操作说明显示在界面上。\n9. 摄像机跟随主角横向滚动。\n10. 直接输出以 <!DOCTYPE html> 开头的完整代码，不要省略任何部分，不要用注释代替代码。",
+  "target": "mario.html",
+  "files": {
+    "mario_test.cmd": "@echo off\r\nchcp 65001 >NUL\r\nsetlocal\r\nrem 判据脚本不随本仓库分发，先用环境变量指到它们所在目录：\r\nrem   set MARIO_JUDGE_DIR=<判据脚本所在目录>\r\nrem   set NODE_PATH=<全局 node_modules 目录>\r\nif \"%MARIO_JUDGE_DIR%\"==\"\" ( echo 请先设置 MARIO_JUDGE_DIR & exit /b 2 )\r\nrem --- 判据脚本需要绝对路径（%~f1）：它们会在 html 同目录生成 instrumented 副本并拼 file:// URL ---\r\nrem --- 1) 静态 10 条硬性要求 ---\r\npy -3 \"%MARIO_JUDGE_DIR%\\check_mario_html.py\" \"%~f1\" > _static.txt\r\ntype _static.txt\r\nfindstr /C:\"[ ]\" _static.txt > _missing.txt\r\nfor %%A in (_missing.txt) do set MISSING=%%~zA\r\nif not \"%MISSING%\"==\"0\" goto fail\r\nrem --- 2) 机制：踩怪 / 金币 / 过关，真实浏览器 ---\r\nnode \"%MARIO_JUDGE_DIR%\\mario-mechanics-generic.js\" \"%~f1\" \"%~f1.mech\"\r\nif errorlevel 1 goto fail\r\nrem --- 3) 机器人真玩 ~60s ---\r\nnode \"%MARIO_JUDGE_DIR%\\mario_botplay.js\" \"%~f1\" \"%~f1.bot\"\r\nif errorlevel 1 goto fail\r\necho ALL CHECKS PASSED\r\nexit /b 0\r\n:fail\r\necho ---- MISSING REQUIREMENTS ----\r\ntype _missing.txt\r\necho CHECKS FAILED\r\nexit /b 1\r\n"
+  },
+  "test_cmd": "mario_test.cmd mario.html",
+  "pass_regex": "ALL CHECKS PASSED",
+  "fail_regex": "CHECKS FAILED",
+  "timeout": 420
+}

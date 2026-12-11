@@ -1,0 +1,8 @@
+{
+  "mode": "repo",
+  "repo": "examples/repo_demo",
+  "prompt": "src/calc.py 里的 add 函数把两个数相加却返回了差，请修好它。",
+  "target": "src/calc.py",
+  "test_cmd": "{python} tests/test_calc.py",
+  "timeout": 60
+}
