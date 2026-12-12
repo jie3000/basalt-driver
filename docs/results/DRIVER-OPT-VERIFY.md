@@ -165,3 +165,66 @@ Mario 那列（`docs/RUNTIME-CAPABILITIES.md` 第 11 条）**没能复现**：�
 按首轮产物 +「静态通过数 + 机制通过数」算，产出量~效果是 **−0.692**（表里写 +0.664，符号相反）。
 其它口径与细节见 `docs/RUNTIME-CAPABILITIES.md` 第 11 条的复算说明。**别单独拿 Mario 那半边当「产出量能预测效果」的依据**；
 产出量在排序里仍然只做破平手，不受这一条影响。
+
+## 八、2026-12-13 补修两处静态盲区 + 全量重判
+
+第七节末尾记的两处「已定位、没改」的静态盲区，这一轮修了。判据脚本在本机
+（`E:\basalt\deploy\check_mario_html.py`，不随仓库分发），改前先留档
+`check_mario_html.py.pre-offbyone-20261212`。
+
+### 8.1 改了什么
+
+| 盲区 | 修法 |
+|---|---|
+| `if (V < N)` 把「能推进到 index N」数成 N 关 | 分支里**真的去加载下一关**（`loadLevel(V+1)` / `startLevel(V+1)`）时，关卡编号能到 N → 实际 **N+1 关**；只有比较、没有推进动作的不动 |
+| 关卡名数组叫通用名 `names`（不带 level 前缀，受控清单抓不到） | 通用名数组要同时满足三条才当关卡数：① 元素全是字符串字面量；② 元素像标题（多数以大写 / 数字开头，敌人名一般全小写）；③ 在关卡上下文里（函数体里有关卡计数器，或数组用关卡计数器索引）。受控清单本身**不收 `names`** |
+
+先跑了 9 条正反例单元自检（`E:\basalt\deploy\_scratch\test_new_level_rules.py`）：
+正例（推进下一关、`++` 写法、关卡名数组在关卡上下文里、顶层数组 + 关卡计数器索引、数字开头的关卡名）全部生效；
+反例（只有比较没有推进、比较的是别的变量、通用名数组装的是全小写敌人名、通用名数组不在关卡上下文里）全部不生效。
+
+### 8.2 全量静态重判（73 个产物，三版对照）
+
+| 产物 | 补关卡集合名词之前 | 上一轮 | 本轮 |
+|---|---|---|---|
+| `runs/mario-fn-driver2/r0c0` | 9/10（levels 0） | 9/10（levels 2） | **10/10（levels 3）** |
+| `runs/mario-fn-verify/r0c0–r0c3` | 9/10（levels 0） | 10/10（levels 3） | 10/10（levels 3） |
+| `fixed-games-max128k/deepseek-v4.1-flash-mario.html` | 9/10（levels 0） | 10/10（levels 3） | 10/10（levels 3） |
+| `mario-compare/…-deepseek-v4.1-flash.html` | 9/10（levels 0） | 10/10（levels 3） | 10/10（levels 3） |
+| `mario-compare/…-inkling2-nvfp4-1m-spec0.html` | 8/10（levels 0） | 9/10（levels 3） | 9/10（levels 3） |
+
+**本轮（上一轮 → 本轮）只有 1 个产物变化**：`mario-fn-driver2` 的 r0c0，levels 2 → 3、9/10 → 10/10。
+**没有一个产物被判得更差**（0 个 levels 下降、0 个 passed 下降）。
+这一轮的产物数是 73（上一轮 72 —— 多了 `mario-fn-driver2` 那份）。
+
+读代码确认过 FN driver2 r0c0 确实是三关，不是判据抬上去的：
+`buildLevel(n)` 里 `n === 0 ? 160 : n === 1 ? 180 : 200` 三种宽度、
+关卡名数组 `["Green Hills","Crystal Caves","Sky Castle"]`、
+推进条件 `if(levelIndex < 2) loadLevel(levelIndex + 1)`（编号 0/1/2）。
+
+### 8.3 完整门禁重跑（静态结论变了的那一份）
+
+在临时目录里跑，没覆盖原目录的旧结果（`E:\basalt\deploy\_scratch\rejudge-20261213\`）：
+
+```
+静态 10/10（levels 3）
+STOMP   : PASS  enemy #0 (offset -6): dead, score 0 -> 300, alive enemies 8 -> 7   page errors 0
+COIN    : PASS  score 0 -> 100, coins 0 -> 1, list 45 -> 45                        page errors 0
+GOAL    : PASS  numtile offset(0,0): score 0 -> 2300, state 'playing' -> 'transition' page errors 0
+SURVIVE : PASS  alive for 5s: state 'playing', lives 3 -> 3, y 225.35, canvas 256
+MECHANICS: 4 passed, 0 failed
+机器人：STARTED true / ADVANCED true（162 色、像素变化 100%）/ PLAYABLE true / 致命错 0
+ALL CHECKS PASSED
+```
+
+**FN driver2 的 r0c0 这份现在是完整通过的**（静态 10 + 机制 4/4 + 可玩）——
+它此前挂在「关卡数」这一条上，是判据问题，不是产物缺陷。
+
+### 8.4 这次没做的
+
+同一份产物里还有两个同向信号：`levelIndex = (levelIndex + 1) % 3`（取模 = 3 关）、
+`buildLevel(n)` 的三个 `n ===` 分支。两条都比现在的规则更硬，但会影响到更多产物，
+超出「修两处盲区」的范围，留到下一轮单独做（做了照样要全批次重判）。
+
+**这一轮只改了静态判据**：机制 / 机器人 / 重开三段判据（`mario-mechanics-generic.js`、
+`mario_botplay.js`、`mario_restart_test.js`）没动，所以其余产物的门禁结论沿用上一轮。

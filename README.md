@@ -544,8 +544,8 @@ python compare_mario.py runs/mario-compare "driver-r1f1=runs/.../r1f1/mario.html
 `task_mario.json` 是旧基线（无附加要求），`task_mario_rich.json` 是新参数那一轮。
 保留旧文件是为了让旧基线还能按原口径复现。
 
-判据踩过的 19 个坑、两个已定位未修的静态盲区、四例还没归因完的观察，以及「判据也会假通过」那一节，
-都拆到了 [`docs/JUDGE-PITFALLS.md`](docs/JUDGE-PITFALLS.md)。
+判据踩过的 19 个坑、两个已定位的静态盲区（2026-12-13 已修并全量重判）、四例还没归因完的观察，
+以及「判据也会假通过」那一节，都拆到了 [`docs/JUDGE-PITFALLS.md`](docs/JUDGE-PITFALLS.md)。
 
 ---
 
