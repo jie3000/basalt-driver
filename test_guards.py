@@ -283,13 +283,33 @@ def _mock_task(tmp):
     return p
 
 
+def _wait_mock(port, timeout=30.0):
+    """等 mock server 真的监听上了再返回。
+
+    固定 sleep(1.5) 在机器忙的时候不够（实测本机有 CUDA 编译任务时会偶发
+    "连接被拒绝"），改成轮询就绪端点。
+    """
+    import urllib.request
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/_count" % port, timeout=5) as resp:
+                json.loads(resp.read().decode("utf-8"))
+            return True
+        except Exception as exc:
+            last = exc
+            time.sleep(0.3)
+    raise RuntimeError("mock server %d 没起来：%s" % (port, last))
+
+
 def _with_mock(port, fn, shape="basalt"):
     srv = subprocess.Popen(
         [sys.executable, str(BASE / "mock_server.py"), str(port), shape],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        time.sleep(1.5)
+        _wait_mock(port)
         return fn()
     finally:
         srv.terminate()
@@ -306,6 +326,30 @@ def _driver(extra, task_path, out, port=8198):
          "--heartbeat", "0", "--no-engine-probe"] + extra,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
     )
+
+
+def t_resume_fingerprint_covers_instruction():
+    """续跑能否复用取决于**完整指纹**：instruction（extra_instruction 也算进去）
+    变了，即使请求参数完全一致，记录也不能复用。
+
+    实测教训：新任务 JSON 的 extra_instruction 手打串了旧版，但 params 一致，
+    旧提示只比 params 就说「可以复用」，实际 load_record 因指纹不符全部重新生成，
+    白烧了一轮生成。续跑提示改用 load_record 判定（ground truth）。
+    """
+    base = B.make_selftest_task()
+    inst_a = B.DEFAULT_INSTRUCTION.format(target="solution.py")
+    inst_b = inst_a + "\n\n" + "附加要求：画面尽量丰富"
+    fp_a = B._fingerprint(base, inst_a, {}, 1000)
+    fp_b = B._fingerprint(base, inst_b, {}, 1000)
+    check("指纹随 instruction 变化", fp_a != fp_b, "%s vs %s" % (fp_a, fp_b))
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "raw").mkdir()
+    (tmp / "raw" / "r0c0.json").write_text(
+        json.dumps({"fingerprint": fp_a, "params": {}}), encoding="utf-8")
+    check("指纹不符时 load_record 返回 None（= 会重新生成）",
+          B.load_record(tmp, "r0c0", fp_b) is None)
+    check("指纹一致时 load_record 返回记录",
+          B.load_record(tmp, "r0c0", fp_a) is not None)
 
 
 def t_resume_no_new_requests():
@@ -326,6 +370,38 @@ def t_resume_no_new_requests():
     check("首次运行每路都立刻落盘 raw 记录", raw == ["r0c0.json", "r0c1.json"], str(raw))
     check("续跑不重新发请求", c1 == 2 and c2 == c1, "c1=%s c2=%s" % (c1, c2))
     check("续跑输出里写明复用", "复用已落盘的生成结果" in p2.stdout, p2.stdout[-600:])
+    check("续跑提示写明会复用", "会直接复用" in p2.stdout, p2.stdout[-600:])
+
+
+def t_resume_mismatched_fingerprint_reported():
+    """指纹对不上的记录必须提示「会重新生成」，不能声称「可以复用」。
+
+    续跑提示用 load_record 做真实判定（题面/指令/参数/seed 任一变化都算不同）。
+    实测教训：params 一致但 instruction 变了，旧版提示只比 params 就说「可以复用」，
+    实际全部重新生成，白烧一轮生成。
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="bon-resume-mismatch-"))
+    task_path = _mock_task(tmp)
+    out = tmp / "runs"
+
+    def body():
+        # 先正常跑一轮，产出新记录
+        _driver(["--n", "1", "--rounds", "1"], task_path, out)
+        # 篡改指纹（模拟题面/指令变了），params 仍然一致
+        rec = out / "raw" / "r0c0.json"
+        data = json.loads(rec.read_text(encoding="utf-8"))
+        data["fingerprint"] = "deadbeefdeadbeef"
+        rec.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        p = _driver(["--n", "1", "--rounds", "1", "--resume"], task_path, out)
+        return p
+
+    p = _with_mock(8198, body)
+    check("指纹不符的记录不会声称「可以复用」",
+          "指纹与本次一致，会直接复用" not in p.stdout
+          and "r0c0" in p.stdout, p.stdout[-600:])
+    check("指纹不符会明确提示重新生成",
+          "指纹与本次不同" in p.stdout and "重新生成" in p.stdout,
+          p.stdout[-600:])
 
 
 def t_budget_stops_new_samples():
@@ -380,6 +456,227 @@ def t_extra_instruction():
           seen.get("text", "")[-200:])
 
 
+# ---------------------------------------------------------------------------
+# 两轮人工 review 反馈 → driver 优化（2026-12-12）
+# ---------------------------------------------------------------------------
+
+
+def t_params_default_no_temperature():
+    """温度/top_p 默认不传：沿用服务端默认，别再显式压成 0.8。
+
+    实测依据（Mario 轮）：driver 显式 temperature=0.8 时，产出比服务端默认（1.0）
+    明显更干 —— 画面细节与动效都掉一截。
+    """
+    import argparse
+    ns = argparse.Namespace(temperature=None, top_p=None, max_tokens=None,
+                            reasoning_effort=None)
+    p = B.build_params(ns)
+    check("默认不传 temperature / top_p",
+          "temperature" not in p and "top_p" not in p, str(p))
+    ns2 = argparse.Namespace(temperature=0.8, top_p=0.95, max_tokens=None,
+                             reasoning_effort=None)
+    p2 = B.build_params(ns2)
+    check("显式给了就带上", p2.get("temperature") == 0.8 and p2.get("top_p") == 0.95,
+          str(p2))
+    proc = subprocess.run(
+        [sys.executable, str(BASE / "best_of_n.py"), "--help"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    check("--temperature 默认是 None（不传）", "default: None" in proc.stdout,
+          proc.stdout[-400:])
+
+
+def t_quality_cmd_parses():
+    """质量分外挂：认 'QUALITY <数字>'；不认时退到最后一行的数字。"""
+    check("QUALITY 7 → 7.0", B.parse_quality("noise\nQUALITY 7\n") == 7.0)
+    check("QUALITY: 91.5 → 91.5", B.parse_quality("QUALITY: 91.5") == 91.5)
+    check("没写 QUALITY → 取最后一行的数字",
+          B.parse_quality("canvas 3 colors 422\n最终得分 88") == 88.0)
+    check("全是文字 → 没有质量分", B.parse_quality("nothing here") is None)
+    check("空输出 → 没有质量分", B.parse_quality("") is None)
+
+
+def t_quality_cmd_does_not_affect_pass():
+    """质量分只作次级排序键，绝不参与 PASS/FAIL；命令挂掉也不能改判分。"""
+    tmp = Path(tempfile.mkdtemp(prefix="bon-quality-"))
+    (tmp / "q.cmd").write_text(
+        "@echo off\r\necho QUALITY 87\r\nexit /b 0\r\n", encoding="utf-8")
+    (tmp / "q_bad.cmd").write_text(
+        "@echo off\r\necho boom\r\nexit /b 1\r\n", encoding="utf-8")
+    task = B.make_selftest_task()
+    # 质量命令在候选目录里执行，所以这里用绝对路径指到脚本。
+    task.quality_cmd = str(tmp / "q.cmd")
+    cand = B.Candidate(idx=0, seed=1000, round=0)
+    cand.code = "def add(a, b):\n    return a + b\n"
+    B.score_candidate(cand, task, tmp)
+    check("质量分解析出来了", cand.quality == 87.0, str(cand.quality))
+    check("质量分不影响门禁判定", cand.test.passed is True and cand.score > 1000,
+          "passed=%s score=%s" % (cand.test.passed, cand.score))
+
+    task2 = B.make_selftest_task()
+    task2.quality_cmd = str(tmp / "q_bad.cmd")
+    cand2 = B.Candidate(idx=1, seed=1001, round=0)
+    cand2.code = "def add(a, b):\n    return a + b\n"
+    B.score_candidate(cand2, task2, tmp)
+    check("质量命令失败 → 只是没有质量分", cand2.quality is None, str(cand2.quality))
+    check("质量命令失败 → 门禁照样过", cand2.test.passed is True, str(cand2.test.passed))
+
+
+def t_quality_cmd_placeholders():
+    """质量命令支持 {dir} / {target} / {python} 占位符。"""
+    tmp = Path(tempfile.mkdtemp(prefix="bon-qph-"))
+    (tmp / "q.py").write_text(
+        "import sys\n"
+        "print('QUALITY 5')\n", encoding="utf-8")
+    task = B.make_selftest_task()
+    task.quality_cmd = '"{python}" "%s" {target}' % (tmp / "q.py")
+    cand = B.Candidate(idx=0, seed=1000, round=0)
+    cand.code = "def add(a, b):\n    return a + b\n"
+    B.score_candidate(cand, task, tmp)
+    check("质量命令占位符能跑", cand.quality == 5.0, str(cand.quality))
+
+
+def t_rank_key_quality_secondary():
+    """排序键 = (门禁分, 质量分)：门禁分优先，质量分只打破同分平局。"""
+    a = B.Candidate(idx=0, seed=1, round=0)
+    a.score = 1000.0
+    a.quality = 10.0
+    b = B.Candidate(idx=1, seed=2, round=0)
+    b.score = 1000.0
+    b.quality = 99.0
+    c = B.Candidate(idx=2, seed=3, round=0)
+    c.score = 1001.0
+    c.quality = 1.0
+    d = B.Candidate(idx=3, seed=4, round=0)
+    d.score = 1000.0
+    d.quality = None
+    ranked = sorted([a, b, c, d], key=B.rank_key, reverse=True)
+    check("门禁分优先于质量分", ranked[0] is c, [x.label for x in ranked])
+    check("同分时质量高的在前", ranked[1] is b, [x.label for x in ranked])
+    check("没有质量分的排在最后", ranked[-1] is d, [x.label for x in ranked])
+
+
+def t_ranker_output_tiebreak():
+    """产出量作破平手：门禁分优先 → 质量分 → 产出 token。
+
+    实测依据：产出量与产物大小相关性近 1.0（年报 +0.989 / Mario +1.000），
+    思考量只有 +0.11~+0.18 —— 所以破平手该用产出量，不是思考量。
+    """
+    r = B.Ranker()
+    x = B.Candidate(idx=0, seed=1, round=0)
+    x.score, x.quality, x.output_tokens = 1000.0, 50.0, 100
+    y = B.Candidate(idx=1, seed=2, round=0)
+    y.score, y.quality, y.output_tokens = 1000.0, 50.0, 900
+    check("同分同质量 → 产出多的排前面", r(y) > r(x), "%s vs %s" % (r(y), r(x)))
+    z = B.Candidate(idx=2, seed=3, round=0)
+    z.score, z.quality, z.output_tokens = -1.0, 50.0, 99999
+    check("门禁分是主键，产出量不能翻盘", r(z) < r(x), "%s vs %s" % (r(z), r(x)))
+    r_off = B.Ranker(use_output=False)
+    check("--no-rank-by-output 时两者平手",
+          r_off(y)[:2] == r_off(x)[:2], "%s vs %s" % (r_off(y), r_off(x)))
+    check("排行榜与最佳候选用同一个排序器",
+          sorted([x, y, z], key=r, reverse=True)[0] is y, "排序器不一致")
+
+
+def t_failure_brief_keeps_items_not_log():
+    """失败摘要只留「哪几条没过」，不倒整段判据日志（防模型逆向判据正则）。"""
+    out = (
+        "前置噪声\n"
+        "  [ ] 月度明细表格\n"
+        "  [ ] 达成率算对\n"
+        "  [x] 单文件无外链\n"
+        + "日志噪音 " * 800 + "\n"
+    )
+    brief = B.failure_brief(out)
+    check("失败项被保留", "月度明细表格" in brief and "达成率算对" in brief, brief[:300])
+    check("判据日志没被整段倒出来", len(brief) < 1500 and "日志噪音" not in brief,
+          "len=%d" % len(brief))
+    check("通过项不喂给模型", "单文件无外链" not in brief, brief[:300])
+
+    # 认不出失败项时退回尾部（真正的错误原因常常在末尾）
+    plain = "3 passed, 1 failed\nAssertionError: expected 5268 got 5000\n"
+    brief2 = B.failure_brief(plain)
+    check("认不出失败项时保留尾部原因", "AssertionError" in brief2, brief2[-300:])
+
+
+def t_failure_brief_keeps_tail_reason_with_items():
+    """有 `[ ]` 失败项时，末尾真正的失败原因也不能丢。
+
+    门禁常把原因放在最后（Mario 门禁的 `---- MISSING REQUIREMENTS ----`）。
+    之前只留失败项名字会把原因一起丢掉 —— 现在额外保留「没被列进失败项」的
+    实质尾部行。
+    """
+    out = (
+        "  [x] 单文件无外链\n"
+        "  [ ] 月度明细表格\n"
+        "---- MISSING REQUIREMENTS ----\n"
+        "  [ ] 月度明细表格\n"
+        "CHECKS FAILED\n"
+        "TypeError: Cannot read properties of undefined (reading 'length')\n"
+    )
+    brief = B.failure_brief(out)
+    check("失败项被保留", "月度明细表格" in brief, brief[:300])
+    check("末尾的真正原因没丢", "TypeError" in brief, brief[-300:])
+    check("判据的结构噪音不喂给模型",
+          "MISSING REQUIREMENTS" not in brief and "CHECKS FAILED" not in brief,
+          brief[:300])
+
+    # 中文原因也要留（本机判据的失败原因大多是中文）
+    cn = (
+        "  [x] 单文件无外链\n"
+        "  [ ] 月度明细表格\n"
+        "缺少 12 个月份标签\n"
+        "年度总计与明细不一致\n"
+    )
+    brief_cn = B.failure_brief(cn)
+    check("中文失败原因没丢",
+          "缺少 12 个月份标签" in brief_cn and "年度总计与明细不一致" in brief_cn,
+          brief_cn[-300:])
+
+
+def t_output_ratio_split():
+    """思考/产出拆分：产出 token = completion - reasoning，占比 = reasoning / completion。"""
+    c = B.Candidate(idx=0, seed=1, round=0)
+    c.tokens = 1000
+    c.reasoning_tokens = 250
+    B.set_token_split(c)
+    check("产出 token 算对", c.output_tokens == 750, str(c.output_tokens))
+    check("思考占比算对", abs(c.reasoning_share - 0.25) < 1e-6, str(c.reasoning_share))
+    c2 = B.Candidate(idx=1, seed=2, round=0)
+    c2.tokens = 0
+    c2.reasoning_tokens = 0
+    B.set_token_split(c2)
+    check("没有 token 也不炸", c2.output_tokens == 0 and c2.reasoning_share == 0.0,
+          "%s/%s" % (c2.output_tokens, c2.reasoning_share))
+    c3 = B.Candidate(idx=2, seed=3, round=0)
+    c3.tokens = 100
+    c3.reasoning_tokens = 999
+    B.set_token_split(c3)
+    check("reasoning 超过 completion 时不越界", c3.output_tokens == 0, str(c3.output_tokens))
+
+
+def t_early_stop_quality_counts():
+    """--early-stop-quality：质量分达标的候选也计入早停计数。"""
+    tmp = Path(tempfile.mkdtemp(prefix="bon-esq-"))
+    (tmp / "q.cmd").write_text(
+        "@echo off\r\necho QUALITY 95\r\nexit /b 0\r\n", encoding="utf-8")
+
+    class C(B.BasaltClient):
+        def chat(self, messages, **params):
+            return B.ChatResult(
+                content="```python solution.py\ndef add(a, b):\n    return a - b\n```",
+                finish_reason="stop", completion_tokens=1, elapsed=0.01)
+
+    task = B.make_selftest_task()
+    task.quality_cmd = str(tmp / "q.cmd")
+    cands = B.sample_round(C(), task, tmp, 0, 4, 1000, {}, concurrency=1,
+                            early_stop=1, early_stop_quality=90.0)
+    check("门禁没过但质量分达标 → 早停计数 +1",
+          len(cands) == 1, "cands=%d" % len(cands))
+    check("质量分被记到候选上", cands and cands[0].quality == 95.0,
+          str(cands[0].quality if cands else None))
+
+
 def t_early_stop():
     """早停：一份通过之后就不再发起新的采样（mock 的 add 形状每次都给正确代码）。"""
     tmp = Path(tempfile.mkdtemp(prefix="bon-early-"))
@@ -428,8 +725,16 @@ def main() -> int:
         t_nonzero_counts_still_fail, t_selftest_and_exit_code,
         t_exit_code_when_all_fail,
         t_summarize_keeps_tail, t_pass_fail_regex,
-        t_resume_no_new_requests, t_budget_stops_new_samples, t_rejudge_builtin,
+        t_resume_fingerprint_covers_instruction, t_resume_no_new_requests,
+        t_resume_mismatched_fingerprint_reported,
+        t_budget_stops_new_samples, t_rejudge_builtin,
         t_extra_instruction, t_early_stop, t_repair_always,
+        t_params_default_no_temperature, t_quality_cmd_parses,
+        t_quality_cmd_does_not_affect_pass, t_quality_cmd_placeholders,
+        t_rank_key_quality_secondary, t_ranker_output_tiebreak,
+        t_failure_brief_keeps_items_not_log, t_failure_brief_keeps_tail_reason_with_items,
+        t_output_ratio_split,
+        t_early_stop_quality_counts,
     ]:
         try:
             fn()

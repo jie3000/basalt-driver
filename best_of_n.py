@@ -9,8 +9,11 @@ best_of_n.py — Basalt 本地模型的「并发采样 → 跑测试 → 排序 
 设计要点（对应「loop 训出来的 gate 用外部工具替代」）：
   1. 每路采样都是**独立请求**，不共享对话历史 —— 避免同一会话里的锚定效应；
   2. 测试就是客观裁判：先按通过率排序，而不是按模型自己的信心；
-  3. 修复轮同样开**新请求**（只喂题目 + 当前代码 + 失败输出），不喂之前的对话；
-  4. 每路用不同 seed + 温度，保证候选之间有真正的多样性。
+  3. 修复轮同样开**新请求**（只喂题目 + 当前代码 + 失败摘要），不喂之前的对话；
+  4. 每路用不同 seed，保证候选之间有真正的多样性；temperature / top_p **默认不传**，
+     沿用服务端默认（实测：显式 temperature=0.8 会把产出风格压掉，见 README）。
+  5. 门禁只管「对不对」，质量外挂只管「好不好」：质量分**不参与 PASS/FAIL**，
+     只作次级排序键 —— 全过时分数相同时，best-of-n 才有「谁更好」的信号。
 """
 
 from __future__ import annotations
@@ -52,12 +55,13 @@ DEFAULT_INSTRUCTION = """请解决下面这个问题。
 - 代码要完整：包含所有 import、函数定义和必要的入口，不要用「...」省略任何实现。
 - 不要在代码块外重复贴一遍代码。"""
 
-REPAIR_INSTRUCTION = """下面是一个未通过测试的解答和它的测试失败输出。
+REPAIR_INSTRUCTION = """下面是一个未通过测试的解答和它的失败摘要（只列出没过的检查项）。
 
 请重新给出一份**完整修正版**代码。
 
 要求：
 - 只针对失败原因修改，保持原来正确的部分不变。
+- 按需求本身修，不要为了通过检查而写特例/硬编码（例如把期望值直接塞进代码）。
 - 最终答案里必须包含**一份完整可运行的代码**，放在一个 ``` 代码块里，语言标记后写上目标文件名（例如 ```python {target}）。
 - 代码要完整，不要省略任何实现。
 - 可以在思考里先定位失败原因。"""
@@ -105,6 +109,10 @@ class Task:
     # 实测依据：Driver 产出的 Mario 29~32 KB / 画布 63~202 色，而同一模型单次直出的版本
     # 68.7 KB / 423 色；driver 的输出格式约束可能压抑了内容丰富度，需要一个钩子把要求补回去。
     extra_instruction: str = ""
+    # 质量分外挂：命令在候选目录里跑，输出 "QUALITY <数字>"（或最后一行的数字）。
+    # 它**不参与 PASS/FAIL**，只作次级排序键（门禁只测「对不对」）。
+    quality_cmd: str = ""
+    quality_timeout: int = 180
 
 
 @dataclass
@@ -165,6 +173,10 @@ class Candidate:
     chat_error: str = ""
     files: Dict[str, str] = field(default_factory=dict)
     diff: str = ""
+    quality: Optional[float] = None   # 质量分（None = 没跑或没解析出来）
+    quality_raw: str = ""             # 质量命令的原始输出（截断，便于排查）
+    output_tokens: int = 0            # 产出 token（completion 扣掉思考）
+    reasoning_share: float = 0.0      # 思考占比 = reasoning / completion
 
     @property
     def label(self) -> str:
@@ -291,7 +303,8 @@ def _record_file(run_dir: Path, label: str) -> Path:
     return run_dir / "raw" / (label + ".json")
 
 
-def save_record(run_dir: Path, cand: Candidate, fingerprint: str) -> None:
+def save_record(run_dir: Path, cand: Candidate, fingerprint: str,
+                params: Optional[Dict[str, Any]] = None) -> None:
     """**每路一回来就落盘**——实测教训：等 4 路全回来才落盘，被杀就全丢。"""
     path = _record_file(run_dir, cand.label)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +317,9 @@ def save_record(run_dir: Path, cand: Candidate, fingerprint: str) -> None:
         "parent": cand.parent,
         "parent_label": cand.parent_label,
         "fingerprint": fingerprint,
+        # 当时的请求参数：续跑时用来精确比对「哪些参数变了」，
+        # 好在提示里说清楚是复用还是重跑，而不是笼统地说「指纹变了会重跑」。
+        "params": params or {},
         "content": cand.content,
         "reasoning": cand.reasoning,
         "finish_reason": cand.finish_reason,
@@ -345,6 +361,7 @@ def candidate_from_record(data: Dict[str, Any], idx: int, seed: int, round_no: i
     cand.elapsed = float(data.get("elapsed") or 0.0)
     cand.truncated = cand.finish_reason == "length"
     cand.reused = True
+    set_token_split(cand)
     return cand
 
 
@@ -357,6 +374,7 @@ def fill_from_result(cand: Candidate, res: "ChatResult") -> None:
     cand.finish_reason = res.finish_reason
     cand.elapsed = res.elapsed
     cand.truncated = res.truncated
+    set_token_split(cand)
 
 
 # --------------------------------------------------------------------------------------
@@ -721,6 +739,76 @@ def summarize_failures(output: str, max_chars: int = 2500) -> str:
     return text
 
 
+GATE_ITEM_FAIL = re.compile(r"^\s*\[ \]\s*(.+?)\s*$", re.M)
+GATE_ITEM_PASS = re.compile(r"^\s*\[x\]\s*(.+?)\s*$", re.M)
+PYTEST_ITEM_FAIL = re.compile(r"^FAILED\s+(\S+)(?:\s+-\s*(.*))?$", re.M)
+UNIT_ITEM_FAIL = re.compile(r"^(FAIL|ERROR):\s*(.+)$", re.M)
+# 这些行是判据自己的结构噪音，不必回灌给模型
+BRIEF_NOISE = re.compile(
+    r"^(?:----\s*MISSING\s+REQUIREMENTS\s*----|CHECKS\s+FAILED|ALL\s+CHECKS\s+PASSED"
+    r"|\d+\s+(?:passed|failed|error)s?\b.*|[.\s]*)$", re.I)
+# 只有「像错误原因」的行才值得回灌（异常 / 断言 / 回溯 / 文件行号）。
+# 中英文都要认：本机判据的失败原因常是中文（"缺少 12 个月份"）。
+BRIEF_DETAIL = re.compile(
+    r"(?:Error|Exception|assert|Traceback|expected|actual|"
+    r"File \"|line \d+|\bE\s+\b"
+    r"|错误|失败|缺少|没有|不符|不一致|未通过|不合法|超时|异常|断言|应为|实际)",
+    re.I)
+
+
+def failure_brief(output: str, max_chars: int = 1200) -> str:
+    """喂给修复轮的失败摘要：**只说「哪几条没过」**，不倒整段判据日志。
+
+    实测教训（Mario 轮）：把整段门禁 stdout 倒给模型，修复轮的思考会整段
+    跑去逆向判据正则（"怎么让 findstr 判过"），产出反而更差。所以这里只保留
+    失败项的名字，并且优先用判据自己的 `[ ]` 约定（项目判据脚本都按这个输出）。
+
+    **但真正的失败原因常常在输出末尾**（门禁把 `---- MISSING REQUIREMENTS ----`
+    放在最后）—— 所以尾部那些**没有出现在失败项里**的实质行（异常、回溯、
+    断言信息）仍然要留下，只丢掉判据的结构噪音和已经列过的失败项。
+    """
+    if not output:
+        return "(没有输出)"
+    items: List[str] = []
+    for m in GATE_ITEM_FAIL.findall(output):
+        items.append(m.strip())
+    if not items:
+        for name, reason in PYTEST_ITEM_FAIL.findall(output):
+            items.append(("%s - %s" % (name, (reason or "").strip())).strip(" -"))
+    if not items:
+        for kind, name in UNIT_ITEM_FAIL.findall(output):
+            items.append("%s: %s" % (kind, name.strip()))
+    if items:
+        uniq: List[str] = []
+        for it in items:
+            it = it[:160]
+            if it and it not in uniq:
+                uniq.append(it)
+        text = ("未通过的检查项（按需求本身修，不要为了通过检查写特例）：\n"
+                + "\n".join("- " + it for it in uniq[:15]))
+        # 尾部还可能有没被列进失败项的实质原因（异常 / 断言 / 回溯）—— 要留，
+        # 但只留「像错误原因」的行，否则大段日志噪音又会灌进修复轮。
+        seen = {it.split(":")[0].strip() for it in uniq}
+        extra: List[str] = []
+        for ln in [l.rstrip() for l in output.replace("\r", "\n").split("\n") if l.strip()]:
+            if GATE_ITEM_FAIL.match(ln) or GATE_ITEM_PASS.match(ln):
+                continue
+            if BRIEF_NOISE.match(ln.strip()):
+                continue
+            if not BRIEF_DETAIL.search(ln):
+                continue
+            if any(s and s in ln for s in seen):
+                continue
+            extra.append(ln.strip()[:300])
+        if extra:
+            text += "\n[失败详情]\n" + "\n".join(extra[:8])
+    else:
+        text = _tail_of_block(output, 15)
+    if len(text) > max_chars:
+        text = text[: max_chars // 2] + "\n...[截断]...\n" + text[-max_chars // 2 :]
+    return text
+
+
 def _safe_join(root: Path, rel: str) -> Path:
     """把任务/模型给的相对路径安全地落到 root 下，越界直接报错。"""
     root = Path(root).resolve()
@@ -846,6 +934,146 @@ def score_of(test: Optional[TestResult]) -> float:
     if test.passed:
         return 1000.0 + test.passed_count
     return float(test.passed_count) - 0.001 * float(test.failed_count + test.error_count)
+
+
+def set_token_split(cand: Candidate) -> None:
+    """把 completion token 拆成「思考」和「产出」两份。
+
+    实测（销售年报轮）：同一预算下，思考占比 67% 的那份产出 token 多 72%
+    —— 少想多做，页面更厚、图表更多。所以这个比值本身就是产出效率的观测量，
+    必须记下来（report.json / 排行榜都会展示）。
+    """
+    total = int(cand.tokens or 0)
+    think = int(cand.reasoning_tokens or 0)
+    if total <= 0:
+        cand.output_tokens = 0
+        cand.reasoning_share = 0.0
+        return
+    think = max(0, min(think, total))
+    cand.output_tokens = total - think
+    cand.reasoning_share = round(think / float(total), 4)
+
+
+QUALITY_WORD = re.compile(r"quality", re.I)
+NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def parse_quality(output: str) -> Optional[float]:
+    """从质量命令的输出里解析一个分数。
+
+    优先认带 QUALITY 字样的行（取该行最后一个数字）；没有就退化到
+    「最后一行里的最后一个数字」—— **只扫最后一行，不扫全文**：
+    门禁输出里到处是数字（"13 行表格"、"3 个 canvas"），扫全文会把它们
+    误当成质量分。
+    """
+    if not output:
+        return None
+    lines = [ln.strip() for ln in output.replace("\r", "\n").split("\n") if ln.strip()]
+    for ln in reversed(lines):
+        if QUALITY_WORD.search(ln):
+            nums = NUM_RE.findall(ln)
+            if nums:
+                try:
+                    return float(nums[-1])
+                except ValueError:
+                    pass
+    if lines:
+        nums = NUM_RE.findall(lines[-1])
+        if nums:
+            try:
+                return float(nums[-1])
+            except ValueError:
+                return None
+    return None
+
+
+def run_quality(cmd: str, workdir: Path, timeout: int = 180) -> Tuple[Optional[float], str]:
+    """在候选目录里跑质量命令，返回（分数, 原始输出尾部）。
+
+    质量分**不参与 PASS/FAIL**：命令失败 / 超时 / 解析不出来，都只是「没有质量分」。
+    """
+    if not cmd:
+        return None, ""
+    full = _expand_python(cmd)
+    try:
+        proc = subprocess.run(
+            full,
+            shell=True,
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        return None, "TIMEOUT after %ss" % timeout
+    except Exception as exc:
+        return None, "%s: %s" % (type(exc).__name__, exc)
+    val = parse_quality(out)
+    tail = out[-800:]
+    if code != 0:
+        tail = "[exit %d]\n" % code + tail
+    return val, tail
+
+
+def apply_quality(cand: Candidate, task: Task, workdir: Path) -> None:
+    """跑质量外挂命令，把分数记到候选上（**不影响 PASS/FAIL**）。
+
+    命令在**候选目录**里执行，所以它能直接看到这一份候选的产物。
+    支持占位符：``{dir}`` = 候选目录、``{target}`` = 目标文件名、``{python}`` = 当前解释器。
+    """
+    if not task.quality_cmd:
+        return
+    cmd = task.quality_cmd.replace("{dir}", str(workdir)).replace("{target}", task.target)
+    val, raw = run_quality(cmd, workdir, task.quality_timeout)
+    cand.quality = val
+    cand.quality_raw = raw
+
+
+class Ranker:
+    """排序器：门禁分 → 质量分 → （可选）产出量。
+
+    默认带上产出量。实测（年报 10 份 + Mario 8 个模型）：产出量与产物大小
+    相关性几乎 1.0，思考量却只有 +0.11~+0.18 —— 产出多 = 东西更全。
+    但产出量只做**破平手**，绝不当主键：门禁不过的候选不会因为产出多就上位。
+    """
+
+    def __init__(self, use_output: bool = True) -> None:
+        self.use_output = use_output
+
+    def __call__(self, cand: Candidate) -> Tuple[float, ...]:
+        q = cand.quality if cand.quality is not None else float("-inf")
+        if self.use_output:
+            return (cand.score, q, float(cand.output_tokens))
+        return (cand.score, q)
+
+
+def rank_key(cand: Candidate) -> Tuple[float, float]:
+    """统一排序键：(门禁分, 质量分)。保留给只认两元的调用点。
+
+    门禁分优先（对不对），质量分次之（好不好）。没有质量分的候选排在
+    有质量分的后面 —— 这样「门禁全过、但质量分能挑出更好的那份」才成立。
+    """
+    q = cand.quality if cand.quality is not None else float("-inf")
+    return (cand.score, q)
+
+
+def rank_key_with_output(cand: Candidate) -> Tuple[float, float, float]:
+    """在 rank_key 之后追加「产出量」（产出 token）作为第三排序键。
+
+    实测依据（年报 10 份 + Mario 8 个模型）：**产出量与产物大小的相关性
+    几乎是 1.0**（年报 +0.989、Mario +1.000），而**思考量与产物大小的相关性
+    只有 +0.11 ~ +0.18**。产出量与「效果」的相关性（+0.66 ~ +0.74）也明显
+    高于思考量（+0.02 ~ +0.37）。
+
+    所以在门禁分相同、质量分也没有（或相同）时，**产出多的那份更值得选**。
+    注意这是**同分时的破平手**，不是主键 —— 门禁不过的候选不会因为产出多就上位。
+    """
+    q = cand.quality if cand.quality is not None else float("-inf")
+    return (cand.score, q, float(cand.output_tokens))
 
 
 # --------------------------------------------------------------------------------------
@@ -1016,7 +1244,7 @@ def materialize(cand: Candidate, task: Task, run_dir: Path) -> Path:
 
 
 def score_candidate(cand: Candidate, task: Task, run_dir: Path) -> None:
-    """把候选代码落盘 + 跑测试 + 打分。"""
+    """把候选代码落盘 + 跑测试 + 打分（+ 可选的质量分）。"""
     if task.mode == "reason":
         cand.test = TestResult(passed=True, exit_code=0, output=extract_final_answer(cand.content))
         cand.score = 0.0
@@ -1030,10 +1258,12 @@ def score_candidate(cand: Candidate, task: Task, run_dir: Path) -> None:
         cand.test = run_tests(task, {}, d)
         cand.score = score_of(cand.test)
         cand.diff = compute_diff(task, cand)
+        apply_quality(cand, task, d)
         return
     d = materialize(cand, task, run_dir)
     cand.test = run_tests(task, {**task.files, task.target: cand.code}, d)
     cand.score = score_of(cand.test)
+    apply_quality(cand, task, d)
 
 
 def _finish_candidate(cand: Candidate, task: Task, run_dir: Path) -> Candidate:
@@ -1101,7 +1331,7 @@ def _run_generation(
             # 记账与落盘都放在工作线程里立刻做：主线程消费 as_completed 会有滞后，
             # 滞后就意味着「预算已经超了却还是多发了一路」以及「被杀时丢最后一路的产物」。
             budget.add(res.completion_tokens)
-            save_record(run_dir, cand, job["fingerprint"])
+            save_record(run_dir, cand, job["fingerprint"], job.get("params"))
         else:
             cand.chat_error = res.error
         if on_result is not None:
@@ -1146,6 +1376,7 @@ def sample_round(
     probe: Optional[Any] = None,
     resume: bool = False,
     early_stop: int = 0,
+    early_stop_quality: Optional[float] = None,
 ) -> List[Candidate]:
     """并发采 n 份候选，跑测试，打分。
 
@@ -1188,17 +1419,34 @@ def sample_round(
     should_start = None
     on_result = None
     if early_stop and task.mode != "reason":
-        state = {"passed": 0, "stopped": False}
+        state = {"passed": 0, "stopped": False, "gate_passed": 0}
 
         def _on_result(cand: Candidate) -> None:
             _finish_candidate(cand, task, run_dir)
-            if cand.test and cand.test.passed and not cand.test.skipped:
-                state["passed"] += 1
-                print("[早停] %s 通过（累计 %d/%d）" % (cand.label, state["passed"], early_stop),
-                      flush=True)
-                if state["passed"] >= early_stop:
-                    state["stopped"] = True
-                    print("[早停] 已达标，不再发起新的采样（已在飞的会跑完）", flush=True)
+            passed = bool(cand.test and cand.test.passed and not cand.test.skipped)
+            qualified = (
+                early_stop_quality is not None
+                and cand.quality is not None
+                and cand.quality >= early_stop_quality
+            )
+            if not (passed or qualified):
+                return
+            state["passed"] += 1
+            why = []
+            if passed:
+                state["gate_passed"] += 1
+                why.append("通过门禁")
+            if qualified:
+                why.append("质量分 %.3f ≥ %.3f" % (cand.quality, early_stop_quality))
+            print("[早停] %s %s（累计 %d/%d）" % (cand.label, "，".join(why),
+                                                state["passed"], early_stop), flush=True)
+            if state["passed"] >= early_stop:
+                state["stopped"] = True
+                print("[早停] 已达标，不再发起新的采样（已在飞的会跑完）", flush=True)
+                if state["gate_passed"] == 0:
+                    # 早停是按质量分触发的，没有任何候选通过门禁 —— 这轮不会有「通过」的产物。
+                    print("[早停] 注意：目前没有任何候选通过门禁（本轮早停由质量分触发），"
+                          "退出码将是 1。", flush=True)
 
         def _should_start() -> bool:
             return not state["stopped"]
@@ -1232,14 +1480,16 @@ def repair_candidates(
     heartbeat: float = 0.0,
     probe: Optional[Any] = None,
     resume: bool = False,
+    ranker: Optional[Any] = None,
 ) -> List[Candidate]:
     """拿失败候选去修：**开新请求**，只喂题目 + 当前代码 + 失败输出（不喂对话历史）。"""
+    ranker = ranker or Ranker()
     # 网络/服务端失败（chat_error）的候选不喂回修复轮 —— 喂空代码只会浪费一轮
     losers = [
         c for c in cands
         if (c.test is None or not c.test.passed) and not c.chat_error
     ]
-    losers.sort(key=lambda c: c.score, reverse=True)
+    losers.sort(key=ranker, reverse=True)
     losers = losers[:top_k]
     if not losers:
         return []
@@ -1251,7 +1501,7 @@ def repair_candidates(
     jobs: List[Dict[str, Any]] = []
     for j, parent in enumerate(losers):
         seed = seed_base + j
-        fail_out = summarize_failures((parent.test.output if parent.test else "") or "(no output)")
+        fail_out = failure_brief((parent.test.output if parent.test else "") or "(no output)")
         fence = _fence_for(fail_out)
         if task.mode == "repo":
             body = "\n\n".join(
@@ -1351,8 +1601,9 @@ def vote(cands: List[Candidate]) -> Tuple[str, Dict[str, int], Dict[str, str]]:
 
 
 def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: argparse.Namespace,
-                 stem: str = "report") -> None:
-    ranked = sorted(all_cands, key=lambda c: c.score, reverse=True)
+                 stem: str = "report", ranker: Optional[Any] = None) -> None:
+    ranker = ranker or Ranker()
+    ranked = sorted(all_cands, key=ranker, reverse=True)
     payload = {
         "task": {
             "target": task.target,
@@ -1367,6 +1618,9 @@ def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: ar
             "rounds": getattr(args, "rounds", 0),
             "temperature": getattr(args, "temperature", None),
             "top_p": getattr(args, "top_p", None),
+            "temperature_sent": getattr(args, "temperature", None) is not None,
+            "quality_cmd": getattr(args, "quality_cmd", "") or getattr(task, "quality_cmd", ""),
+            "early_stop_quality": getattr(args, "early_stop_quality", None),
             "max_tokens": getattr(args, "max_tokens", None),
             "reasoning_effort": getattr(args, "reasoning_effort", None),
             "repair_top": getattr(args, "repair_top", 0),
@@ -1400,6 +1654,10 @@ def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: ar
                 "tokens": c.tokens,
                 "prompt_tokens": c.prompt_tokens,
                 "reasoning_tokens": c.reasoning_tokens,
+                "output_tokens": c.output_tokens,
+                "reasoning_share": c.reasoning_share,
+                "quality": c.quality,
+                "quality_raw": (c.quality_raw or "")[-400:],
                 "finish_reason": c.finish_reason,
                 "gen_seconds": round(c.elapsed, 1),
                 "gen_tps": round(c.tokens / c.elapsed, 1) if c.elapsed > 0 else None,
@@ -1426,24 +1684,30 @@ def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: ar
         "",
     ]
     if task.mode != "reason":
-        lines += ["| 候选 | 轮次 | 分数 | 通过 | 通过/失败 | 耗时(s) | token | 改动文件 |", "|---|---|---|---|---|---|---|---|"]
+        lines += ["| 候选 | 轮次 | 分数 | 质量分 | 通过 | 通过/失败 | 耗时(s) | token | 产出token | 思考占比 | 改动文件 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for c in ranked:
             t = c.test
             bad = (t.failed_count if t else 0) + (t.error_count if t else 0)
             lines.append(
-                "| %s | %d | %.3f | %s | %s/%s | %s | %d | %s |"
+                "| %s | %d | %.3f | %s | %s | %s/%s | %s | %d | %d | %.1f%% | %s |"
                 % (
                     c.label,
                     c.round,
                     c.score,
+                    ("%.3f" % c.quality) if c.quality is not None else "-",
                     "PASS" if t and t.passed else "FAIL",
                     t.passed_count if t else "-",
                     bad,
                     round(t.duration, 1) if t else "-",
                     c.tokens,
+                    c.output_tokens,
+                    c.reasoning_share * 100.0,
                     ", ".join(sorted(c.files.keys())) if c.files else (task.target if c.code else "-"),
                 )
             )
+        lines += ["", "> 思考占比 = reasoning_tokens / completion_tokens。占比越低说明「少想多做」——"
+                      "同预算下产出 token 更多（年报那轮 r0c3 更厚就是这么来的）。"]
     else:
         lines += ["| 候选 | 轮次 | 投票键 | token |", "|---|---|---|---|"]
         for c in ranked:
@@ -1461,20 +1725,26 @@ def write_report(run_dir: Path, task: Task, all_cands: List[Candidate], args: ar
     (run_dir / (stem + ".md")).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def print_leaderboard(cands: List[Candidate], task: Task) -> None:
-    ranked = sorted(cands, key=lambda c: c.score, reverse=True)
-    print("\n" + "=" * 72)
+def print_leaderboard(cands: List[Candidate], task: Task,
+                      ranker: Optional[Any] = None) -> None:
+    ranker = ranker or Ranker()
+    ranked = sorted(cands, key=ranker, reverse=True)
+    print("\n" + "=" * 96)
     print("排行榜")
-    print("=" * 72)
+    print("=" * 96)
     if task.mode != "reason":
-        print("%-10s%-6s%-10s%-8s%-14s%-9s%s" % ("候选", "轮", "分数", "结果", "通过/失败", "耗时s", "改动文件"))
+        print("%-10s%-6s%-10s%-9s%-8s%-14s%-9s%-9s%-8s%s"
+              % ("候选", "轮", "分数", "质量分", "结果", "通过/失败", "耗时s", "产出tok", "思考占比", "改动文件"))
         for c in ranked:
             t = c.test
             res = "PASS" if t and t.passed else "FAIL"
             pc = "%s/%s" % (t.passed_count, t.failed_count + t.error_count) if t else "-"
             dur = round(t.duration, 1) if t else "-"
+            q = ("%.3f" % c.quality) if c.quality is not None else "-"
             files = ", ".join(sorted(c.files.keys())) if c.files else (task.target if c.code else "-")
-            print("%-10s%-6d%-10.3f%-8s%-14s%-9s%s" % (c.label, c.round, c.score, res, pc, dur, files))
+            print("%-10s%-6d%-10.3f%-9s%-8s%-14s%-9s%-9d%-8s%s"
+                  % (c.label, c.round, c.score, q, res, pc, dur, c.output_tokens,
+                     "%.0f%%" % (c.reasoning_share * 100.0), files))
     else:
         print("%-10s%-6s%-56s" % ("候选", "轮", "投票键"))
         for c in ranked:
@@ -1512,6 +1782,8 @@ def load_task(
         pass_regex=data.get("pass_regex", ""),
         fail_regex=data.get("fail_regex", ""),
         extra_instruction=data.get("extra_instruction", ""),
+        quality_cmd=data.get("quality_cmd", ""),
+        quality_timeout=int(data.get("quality_timeout", 180)),
     )
     if task.mode == "repo":
         if not task.repo:
@@ -1603,8 +1875,54 @@ def selftest(run_dir: Path) -> int:
     ns = argparse.Namespace(
         base_url="fake", model="fake", n=2, rounds=1, temperature=0.8, top_p=0.95,
         max_tokens=None, reasoning_effort=None, repair_top=2,
+        quality_cmd="", early_stop_quality=None,
     )
     write_report(run_dir, task, cands + repaired, ns)
+
+    # 质量分作次级排序键：门禁分相同 → 质量高的排前面
+    a = Candidate(idx=0, seed=1, round=0)
+    a.score = 1000.0
+    a.quality = 10.0
+    b = Candidate(idx=1, seed=2, round=0)
+    b.score = 1000.0
+    b.quality = 99.0
+    assert rank_key(b) > rank_key(a), "质量分必须能打破同分的平局"
+    c = Candidate(idx=2, seed=3, round=0)
+    c.score = 1000.0
+    assert rank_key(c) < rank_key(a), "没有质量分的候选要排在有质量分的后面"
+
+    # 失败摘要只保留没过的检查项，不倒整段判据日志
+    brief = failure_brief("前置日志\n  [ ] 月度明细表格\n  [ ] 达成率算对\n" + "x" * 5000)
+    assert "月度明细表格" in brief and "达成率算对" in brief, brief[:200]
+    assert len(brief) < 1500, "失败摘要不该把整段判据日志倒给模型：%d 字" % len(brief)
+
+    # 思考/产出拆分
+    t = Candidate(idx=0, seed=1, round=0)
+    t.tokens = 1000
+    t.reasoning_tokens = 250
+    set_token_split(t)
+    assert t.output_tokens == 750 and abs(t.reasoning_share - 0.25) < 1e-6, (t.output_tokens, t.reasoning_share)
+
+    # 产出量作破平手：门禁分、质量分都相同 → 产出多的排前面
+    r = Ranker()
+    x = Candidate(idx=0, seed=1, round=0)
+    x.score = 1000.0
+    x.quality = 50.0
+    x.output_tokens = 100
+    y = Candidate(idx=1, seed=2, round=0)
+    y.score = 1000.0
+    y.quality = 50.0
+    y.output_tokens = 900
+    assert r(y) > r(x), "同分同质量时，产出多的必须排前面"
+    # 关掉产出量破平手后，两者应当平手
+    r2 = Ranker(use_output=False)
+    assert r2(y)[0] == r2(x)[0] and r2(y)[1] == r2(x)[1]
+    # 门禁分永远优先于产出量：门禁不过的不会因为产出多就上位
+    z = Candidate(idx=2, seed=3, round=0)
+    z.score = -1.0
+    z.quality = 50.0
+    z.output_tokens = 99999
+    assert r(z) < r(x), "门禁分是主键，产出量不能翻盘"
     print("自检通过，报告写在 %s" % (run_dir / "report.md"))
     return 0
 
@@ -1642,7 +1960,7 @@ def apply_to_repo(
     return changed
 
 
-def rejudge_run(run_dir: Path, task: Task) -> List[Candidate]:
+def rejudge_run(run_dir: Path, task: Task, ranker: Optional[Any] = None) -> List[Candidate]:
     """用**当前**判分逻辑重判一次运行已落盘的候选（不重新生成）。
 
     实测依据：判分逻辑修好之后（"0 failed" 被当成失败那个 bug），Qwen4 那轮 10 个候选
@@ -1669,11 +1987,16 @@ def rejudge_run(run_dir: Path, task: Task) -> List[Candidate]:
                 cand.finish_reason = data.get("finish_reason") or ""
                 cand.elapsed = float(data.get("elapsed") or 0.0)
                 cand.truncated = cand.finish_reason == "length"
+                set_token_split(cand)
             except Exception:
                 pass
         started = time.time()
+        # repo 模式的候选目录是 candidates/<label>/repo（副本在 repo/ 子目录里），
+        # 质量命令要跟测试在同一个目录跑，否则它看不到被改过的文件。
+        work = d / "repo" if (task.mode == "repo" and (d / "repo").is_dir()) else d
         cand.test = run_tests(task, {}, d)
         cand.score = score_of(cand.test)
+        apply_quality(cand, task, work)
         print("%-8s %-5s score=%-10.3f 通过/失败=%s/%s  %5.1fs"
               % (cand.label, "PASS" if cand.test.passed else "FAIL", cand.score,
                  cand.test.passed_count, cand.test.failed_count + cand.test.error_count,
@@ -1682,7 +2005,9 @@ def rejudge_run(run_dir: Path, task: Task) -> List[Candidate]:
     return cands
 
 
-def write_rejudge_json(run_dir: Path, cands: List[Candidate]) -> Path:
+def write_rejudge_json(run_dir: Path, cands: List[Candidate],
+                       ranker: Optional[Any] = None) -> Path:
+    ranker = ranker or Ranker()
     rows = [
         {
             "label": c.label,
@@ -1693,13 +2018,35 @@ def write_rejudge_json(run_dir: Path, cands: List[Candidate]) -> Path:
             "error_count": c.test.error_count if c.test else None,
             "exit_code": c.test.exit_code if c.test else None,
             "tokens": c.tokens,
+            "output_tokens": c.output_tokens,
+            "reasoning_share": c.reasoning_share,
+            "quality": c.quality,
             "output_tail": (c.test.output[-1500:] if c.test else ""),
         }
-        for c in sorted(cands, key=lambda x: x.score, reverse=True)
+        for c in sorted(cands, key=ranker, reverse=True)
     ]
     path = run_dir / "rejudge.json"
     path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     return path
+
+
+def build_params(args: argparse.Namespace) -> Dict[str, Any]:
+    """请求参数：**只有显式给了才带上**。
+
+    实测（Mario 轮）：driver 显式传 temperature=0.8 时，产出明显比服务端默认
+    （1.0）更干 —— 画面细节与动效都掉一截。沿用服务端默认更稳，所以默认不传
+    temperature / top_p。
+    """
+    params: Dict[str, Any] = {}
+    if getattr(args, "temperature", None) is not None:
+        params["temperature"] = args.temperature
+    if getattr(args, "top_p", None) is not None:
+        params["top_p"] = args.top_p
+    if getattr(args, "max_tokens", None):
+        params["max_tokens"] = args.max_tokens
+    if getattr(args, "reasoning_effort", None):
+        params["reasoning_effort"] = args.reasoning_effort
+    return params
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1714,8 +2061,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n", type=int, default=8, help="每轮并发采样数")
     ap.add_argument("--rounds", type=int, default=2, help="采样轮数（每轮独立重采 + 修复）")
     ap.add_argument("--repair-top", type=int, default=2, help="每轮拿去修复的失败候选数")
-    ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="采样温度（默认不传 → 沿用服务端默认；显式给值会改变产出风格）")
+    ap.add_argument("--top-p", type=float, default=None,
+                    help="nucleus 采样阈值（默认不传 → 沿用服务端默认）")
+    ap.add_argument("--quality-cmd", default=None,
+                    help="质量分外挂命令：在候选目录里执行；输出 'QUALITY <数字>' 或最后一行的数字。"
+                         "不参与 PASS/FAIL，只作次级排序键")
+    ap.add_argument("--quality-timeout", type=int, default=None, help="质量命令超时秒数（默认 180）")
+    ap.add_argument("--early-stop-quality", type=float, default=None,
+                    help="质量分 ≥ 该值也算一次早停达标（需配合 --quality-cmd）")
+    ap.add_argument("--no-rank-by-output", action="store_true",
+                    help="同分时不用「产出 token 数」破平手（默认用）。"
+                         "实测产出量与产物大小相关性近 1.0，比思考量可靠得多")
     ap.add_argument(
         "--max-tokens",
         type=int,
@@ -1775,21 +2133,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.repo_max_files,
         repo_copy_skip=[x.strip() for x in args.repo_copy_skip.split(",") if x.strip()],
     )
+    if args.quality_cmd:
+        task.quality_cmd = args.quality_cmd
+    if args.quality_timeout:
+        task.quality_timeout = args.quality_timeout
     if args.apply_to_repo and task.mode == "repo" and not task.test_cmd and not args.allow_untested:
         raise SystemExit("repo 模式写回需要 test_cmd；没有测试命令时加 --allow-untested 才会写回")
     run_dir = Path(args.out or (Path("runs") / time.strftime("%Y%m%d-%H%M%S")))
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    # 排序器全局唯一：表格名次、最佳候选、修复轮取谁，全用它，
+    # 否则「报表说 A 第一」和「实际选的是 B」会不一致。
+    ranker = Ranker(use_output=not getattr(args, "no_rank_by_output", False))
+
     if args.rejudge:
         print("== 只重判 %s 里已落盘的候选（不重新生成）==" % run_dir.resolve())
-        cands = rejudge_run(run_dir, task)
+        cands = rejudge_run(run_dir, task, ranker)
         if not cands:
             print("没有找到可重判的候选目录。")
             return 1
-        write_rejudge_json(run_dir, cands)
-        write_report(run_dir, task, cands, args, stem="rejudge")
-        print_leaderboard(cands, task)
-        best = max(cands, key=lambda c: c.score)
+        write_rejudge_json(run_dir, cands, ranker)
+        write_report(run_dir, task, cands, args, stem="rejudge", ranker=ranker)
+        print_leaderboard(cands, task, ranker)
+        best = max(cands, key=ranker)
         print("重判结果：%s" % (run_dir / "rejudge.json"))
         return 0 if best.test and best.test.passed else 1
 
@@ -1801,21 +2167,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("仓库：%s（上下文 %d 个文件：%s）" % (
             task.repo, len(task.repo_context), ", ".join(task.repo_tree.splitlines()[:8])))
     print("输出目录：%s" % run_dir.resolve())
-    if args.resume:
-        print("断点续跑：已存在的 raw/<标签>.json 会直接复用（参数指纹变了会重跑）")
+    if task.quality_cmd:
+        print("质量分外挂：%s（只作次级排序键，不参与 PASS/FAIL）" % task.quality_cmd)
     budget = Budget(args.max_total_tokens, args.time_budget)
     probe = None if args.no_engine_probe else client.engine_progress
     if args.concurrency:
         print("并发上限：%d（引擎槽位不够时设成 max-running，避免服务端排队）" % args.concurrency)
 
-    params: Dict[str, Any] = {
-        "temperature": args.temperature,
-        "top_p": args.top_p,
-    }
-    if args.max_tokens:
-        params["max_tokens"] = args.max_tokens
-    if args.reasoning_effort:
-        params["reasoning_effort"] = args.reasoning_effort
+    params: Dict[str, Any] = build_params(args)
+    if args.resume:
+        print("断点续跑：已存在的 raw/<标签>.json 会直接复用（参数指纹变了会重跑）")
+        # 精确比对：落盘记录里存了当时的请求参数。温度/top_p 的默认值改过（不传），
+        # 旧记录的参数跟这次不一样 → 那些候选会**重新生成**而不是复用。
+        # 这里要说清楚「哪些会重跑」，不能笼统地讲「指纹变了会重跑」。
+        raw_dir = run_dir / "raw"
+        # 用 load_record 做真实判定（ground truth）：复不复用取决于**完整指纹**
+        # （题面 + instruction（extra_instruction 也算进去）+ 参数 + seed），不是只看
+        # 请求参数。实测教训：参数一致但 extra_instruction 不同，字指纹照样对不上，
+        # 旧记录会被重新生成 —— 当时提示却写了「可以复用」，白烧了一轮生成。
+        instruction = task.instruction or (
+            REPO_INSTRUCTION if task.mode == "repo"
+            else DEFAULT_INSTRUCTION.format(target=task.target)
+        )
+        if task.extra_instruction:
+            instruction = instruction + "\n\n" + task.extra_instruction
+        will_reuse: List[str] = []
+        will_regen: List[str] = []
+        unknown: List[str] = []
+        for r in range(args.rounds):
+            for i in range(args.n):
+                label = "r%dc%d" % (r, i)
+                fp = _fingerprint(task, instruction, params, args.seed_base + r * 1000 + i)
+                rec_path = _record_file(run_dir, label)
+                if not rec_path.exists():
+                    continue
+                data = None
+                try:
+                    data = json.loads(rec_path.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+                if data is None:
+                    unknown.append(label)
+                    continue
+                if data.get("fingerprint") == fp:
+                    will_reuse.append(label)
+                else:
+                    will_regen.append(label)
+        if will_reuse:
+            print("提醒：%s 里 %d 条记录指纹与本次一致，会直接复用：%s"
+                  % (raw_dir, len(will_reuse), ", ".join(will_reuse[:6])
+                     + (" …" if len(will_reuse) > 6 else "")), flush=True)
+        if will_regen:
+            print("提醒：%s 里 %d 条记录指纹与本次不同（题面/指令/参数任一变化），"
+                  "这些会重新生成而不是复用：%s"
+                  % (raw_dir, len(will_regen), ", ".join(will_regen[:6])
+                     + (" …" if len(will_regen) > 6 else "")), flush=True)
+        if unknown:
+            print("提醒：%s 里 %d 条记录损坏/读不出来：%s"
+                  % (raw_dir, len(unknown), ", ".join(unknown[:6])), flush=True)
 
     all_cands: List[Candidate] = []
     for r in range(args.rounds):
@@ -1823,10 +2232,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cands = sample_round(client, task, run_dir, r, args.n, args.seed_base + r * 1000, params,
                              concurrency=args.concurrency, budget=budget,
                              heartbeat=args.heartbeat, probe=probe, resume=args.resume,
-                             early_stop=args.early_stop)
+                             early_stop=args.early_stop,
+                             early_stop_quality=args.early_stop_quality)
         all_cands.extend(cands)
-        print_leaderboard(cands, task)
-        write_report(run_dir, task, all_cands, args)  # 每轮落一次报告，被杀也不至于两手空空
+        print_leaderboard(cands, task, ranker)
+        write_report(run_dir, task, all_cands, args, ranker=ranker)  # 每轮落一次报告，被杀也不至于两手空空
 
         if task.mode != "reason" and any(c.test and c.test.passed for c in cands):
             if not args.repair_always:
@@ -1844,21 +2254,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.seed_base + r * 1000 + 500, params,
                 concurrency=args.concurrency, budget=budget,
                 heartbeat=args.heartbeat, probe=probe, resume=args.resume,
+                ranker=ranker,
             )
             all_cands.extend(repaired)
-            print_leaderboard(repaired, task)
-            write_report(run_dir, task, all_cands, args)
+            print_leaderboard(repaired, task, ranker)
+            write_report(run_dir, task, all_cands, args, ranker=ranker)
             if task.mode != "reason" and any(c.test and c.test.passed for c in repaired):
                 print("修复成功，停止。")
                 break
 
     args.budget_snapshot = budget.snapshot()
-    write_report(run_dir, task, all_cands, args)
+    write_report(run_dir, task, all_cands, args, ranker=ranker)
     if not all_cands:
         print("没有拿到任何候选。")
         return 1
-    print_leaderboard(all_cands, task)
-    best = max(all_cands, key=lambda c: c.score)
+    print_leaderboard(all_cands, task, ranker)
+    best = max(all_cands, key=ranker)
     exit_code = 1
     if task.mode == "reason":
         key, counts, samples = vote(all_cands)
@@ -1892,7 +2303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("---- 失败输出尾部 ----")
             print((best.test.output or "")[-1500:])
     if task.mode == "repo" and args.keep_candidates:
-        ranked = sorted(all_cands, key=lambda c: c.score, reverse=True)
+        ranked = sorted(all_cands, key=ranker, reverse=True)
         for c in ranked[args.keep_candidates:]:
             d = run_dir / "candidates" / c.label
             if d.exists():

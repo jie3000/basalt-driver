@@ -138,6 +138,33 @@ def main() -> int:
         backup = out2 / "backup" / "src" / "calc.py"
         assert backup.exists() and backup.read_text(encoding="utf-8") == original, "应备份原文件"
         print("PASS --apply-to-repo 写回成功且有备份 ✓")
+
+        # ---- 4. 质量分外挂：必须在 repo 副本目录里跑（能看到被改过的文件）----
+        q = tmp / "quality.py"
+        q.write_text(
+            "import pathlib, sys\n"
+            "target = sys.argv[1] if len(sys.argv) > 1 else 'src/calc.py'\n"
+            "p = pathlib.Path(target)\n"
+            "t = p.read_text(encoding='utf-8') if p.exists() else ''\n"
+            "print('QUALITY %d' % (100 if 'a + b' in t else 1))\n",
+            encoding="utf-8")
+        qtask = build_task(repo, tmp, test_cmd)
+        qdata = json.loads(qtask.read_text(encoding="utf-8"))
+        qdata["quality_cmd"] = '"{python}" "%s" {target}' % q
+        qtask.write_text(json.dumps(qdata, ensure_ascii=False, indent=2), encoding="utf-8")
+        out3 = tmp / "runs" / "repo3"
+        proc = run_driver(qtask, out3)
+        assert proc.returncode == 0, proc.stdout[-800:]
+        rep3 = json.loads((out3 / "report.json").read_text(encoding="utf-8"))
+        quals = [c["quality"] for c in rep3["candidates"]]
+        assert all(q is not None for q in quals), "每个候选都该有质量分：%s" % quals
+        assert max(quals) == 100, (
+            "质量命令必须跑在 repo 副本目录里（能看到改过的 src/calc.py），"
+            "否则它读不到修复后的文件：%s" % quals)
+        assert any(c["quality"] == 100 for c in rep3["candidates"]), \
+            "修复轮修好的那份质量分应该是 100：%s" % [
+                (c["label"], c["quality"], c["passed"]) for c in rep3["candidates"]]
+        print("PASS repo 模式质量分外挂跑在副本目录里 ✓")
     except AssertionError as exc:
         failures.append(str(exc))
         print("FAIL:", exc)
