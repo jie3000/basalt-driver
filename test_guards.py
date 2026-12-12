@@ -464,8 +464,8 @@ def t_extra_instruction():
 def t_params_default_no_temperature():
     """温度/top_p 默认不传：沿用服务端默认，别再显式压成 0.8。
 
-    实测依据（Mario 轮）：driver 显式 temperature=0.8 时，产出比服务端默认（1.0）
-    明显更干 —— 画面细节与动效都掉一截。
+    实测依据（Mario 轮，同为 high 档）：显式 temperature=0.8 与服务端默认（1.0）
+    的丰富度中位 109 vs 99，差异很小；「0.8 明显更干」的旧判断已被验证推翻。
     """
     import argparse
     ns = argparse.Namespace(temperature=None, top_p=None, max_tokens=None,

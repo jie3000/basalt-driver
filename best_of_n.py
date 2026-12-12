@@ -11,7 +11,8 @@ best_of_n.py — Basalt 本地模型的「并发采样 → 跑测试 → 排序 
   2. 测试就是客观裁判：先按通过率排序，而不是按模型自己的信心；
   3. 修复轮同样开**新请求**（只喂题目 + 当前代码 + 失败摘要），不喂之前的对话；
   4. 每路用不同 seed，保证候选之间有真正的多样性；temperature / top_p **默认不传**，
-     沿用服务端默认（实测：显式 temperature=0.8 会把产出风格压掉，见 README）。
+     沿用服务端默认（实测：显式 temperature=0.8 与服务端默认的丰富度差异很小，
+     默认不传是为了消除口径不一致，见 README）。
   5. 门禁只管「对不对」，质量外挂只管「好不好」：质量分**不参与 PASS/FAIL**，
      只作次级排序键 —— 全过时分数相同时，best-of-n 才有「谁更好」的信号。
 """
@@ -2033,9 +2034,9 @@ def write_rejudge_json(run_dir: Path, cands: List[Candidate],
 def build_params(args: argparse.Namespace) -> Dict[str, Any]:
     """请求参数：**只有显式给了才带上**。
 
-    实测（Mario 轮）：driver 显式传 temperature=0.8 时，产出明显比服务端默认
-    （1.0）更干 —— 画面细节与动效都掉一截。沿用服务端默认更稳，所以默认不传
-    temperature / top_p。
+    实测（Mario 轮，同为 high 档）：显式传 temperature=0.8 与不传（服务端默认 1.0）
+    的丰富度中位是 109 vs 99，差异很小；早先「0.8 明显更干」的判断已被验证推翻。
+    默认不传是为了消除口径不一致，不是为了画质更好。
     """
     params: Dict[str, Any] = {}
     if getattr(args, "temperature", None) is not None:
