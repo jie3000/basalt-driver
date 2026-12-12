@@ -10,9 +10,14 @@
 | n / rounds / repair-top | 4 / 2 / 2 |
 | concurrency / early-stop / repair-always | 2 / 2 / True |
 | reasoning-effort / max-tokens | high / 128000 |
+| 候选数（第 1 轮 / 修复轮） | 4 / 2（**第 2 轮没采样**） |
 | 候选总数 | 6 |
-| completion token 合计 | 376521 |
+| completion token 合计 | 376,521（第 1 轮 303,495 + 修复轮 73,026） |
 | 墙钟（秒） | 4084 |
+
+> 为什么只有 6 份：第 1 轮采 4 份 → 修复轮 1 修 2 份，其中 r1f1 通过 → driver 打印
+> 「修复成功，停止。」就结束了，**没有再进第 2 轮采样**（`best_of_n.py`：修复轮出了通过就 break）。
+> Qwen4 那轮两份修复都没过，才继续第 2 轮采了 4 份 —— 两轮的候选结构因此不同。
 
 | 候选 | 轮次 | 跑批时门禁 | 分数 | token | 生成秒 | t/s |
 |---|---|---|---|---|---|---|

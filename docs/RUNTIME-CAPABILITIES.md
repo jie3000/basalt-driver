@@ -29,8 +29,17 @@ Flash-Next NVFP4（98.8 GB 包跑在 24 GB 卡上，专家走 PCIe，单槽只�
 ## 4. `--max-total-tokens` / `--time-budget`
 
 Qwen4 那轮 Mario：10 次生成共 628,359 completion token，真正采用的优胜候选只用 17k / 27k。
-（注：`docs/results/QWEN4-DRIVER2.md` 的跑批事实里，同一轮的 completion token 合计写的是 480,895，
-与这里的 628,359 对不上；原始 usage 没落盘，这一处**未核对**。）
+（口径核对 2026-12-12：**628,359 和 480,895 不是同一轮**，别当成一个数写错了）
+
+| | 轮次 | effort | 温度 | completion token | 出处 |
+|---|---|---|---|---|---|
+| 这里说的那轮 | `runs/mario-driver2` | **max** | 0.8 | **628,359** | 分数最高的两份是 r1f3（17,247）和 r1f1（27,101），即「17k / 27k」 |
+| QWEN4-DRIVER2.md 报的那轮 | `runs/mario-qwen4-driver2` | **high** | 0.8 | **480,895** | [`results/QWEN4-DRIVER2.md`](results/QWEN4-DRIVER2.md) |
+
+两轮都是 Qwen4-35B-A3B + 0.7.2 引擎 + `n=4 / rounds=2 / repair-top=2 / max-tokens=128000`，
+差在 `reasoning_effort`（max vs high）—— 所以 token 本来就不该相等。
+逐份数字从 `report.json` 的 `tokens` 字段取，与同目录 `raw/*.json` 的 `completion_tokens` 一致（已逐份核对）。
+
 预算超了之后**不再发起**新采样（已经在跑的让它跑完，不做半路掐断），修复轮也不会再进。
 
 ## 5. `--rejudge`：判分逻辑改了不用重新生成

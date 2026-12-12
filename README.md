@@ -92,8 +92,8 @@ driver 对接的是 Basalt 的 OpenAI 兼容接口：`POST /v1/chat/completions`
 
 | 轮次 | 模型 / 引擎 | 候选 | 门禁通过 | completion token | 墙钟 | 详见 |
 |---|---|---|---|---|---|---|
-| driver2（FN） | `fn-nvfp4-512k` / 0.7.2 | 6（首轮 4 + 修复 2） | v5 严格口径 3/6；只看世界完整性 5/6 | 376,521 | 4084 s | [`FN-DRIVER2.md`](docs/results/FN-DRIVER2.md) |
-| driver2（Qwen4） | `qwen4-35b-a3b` / 0.7.2 | 10（首轮 4 + 修复 6） | v5 严格口径 6/10；只看世界完整性 6/10 | 480,895 | 1286 s | [`QWEN4-DRIVER2.md`](docs/results/QWEN4-DRIVER2.md) |
+| driver2（FN） | `fn-nvfp4-512k` / 0.7.2 | 6（第 1 轮 4 + 修复 2；修复轮出了通过就没再采第 2 轮） | v5 严格口径 3/6；只看世界完整性 5/6 | 376,521 | 4084 s | [`FN-DRIVER2.md`](docs/results/FN-DRIVER2.md) |
+| driver2（Qwen4） | `qwen4-35b-a3b` / 0.7.2 | 10（第 1 轮 4 + 修复 2 + 第 2 轮 4） | v5 严格口径 6/10；只看世界完整性 6/10 | 480,895 | 1286 s | [`QWEN4-DRIVER2.md`](docs/results/QWEN4-DRIVER2.md) |
 | 优化验证轮 | `qwen4-35b-a3b` / 0.7.2 | 3 | 3/3（质量分 125 / 99 / 94） | 早停省一份 ≈ 44k | — | [`DRIVER-OPT-VERIFY.md`](docs/results/DRIVER-OPT-VERIFY.md) |
 | 优化验证轮 | `fn-nvfp4-512k` / 0.7.2 | 4 | 0/4（静态盲区已修、机制判据仍挂，见下） | — | — | 同上 |
 | 0.7.3 补验证 | `qwen4-35b-a3b` / 0.7.3 | 3 | 3/3 | 与 0.7.2 逐项相同 | — | 同上 |
@@ -101,6 +101,11 @@ driver 对接的是 Basalt 的 OpenAI 兼容接口：`POST /v1/chat/completions`
 
 跑批当时（判据 v1）的门禁结果是 FN 1/6、Qwen4 0/10 —— 这两个数**不能拿来判断模型好坏**：
 判据从 v1 改到 v5，19 个坑里有 18 个是「模型没问题、判据判失败」。上表用的是全批次重判后的 v5 口径。
+
+另有一轮 Qwen4 **effort=max** 的旧参数轮（`runs/mario-driver2`，同为 0.7.2 引擎）：
+10 份烧掉 **628,359** completion token，静态 10/10 但机制 0/3。
+它和表里 driver2（Qwen4）那轮的 **480,895** 不是同一轮 —— 差在 `reasoning_effort`（max vs high），
+逐份数字与口径见 [`docs/RUNTIME-CAPABILITIES.md`](docs/RUNTIME-CAPABILITIES.md) 第 4 条。
 
 ### 实测拿到的收益
 
@@ -144,8 +149,10 @@ driver 对接的是 Basalt 的 OpenAI 兼容接口：`POST /v1/chat/completions`
    实测：年报 10 份门禁分**完全相同**（都是 1001.000），质量分拉开 114~203，
    人工认定最好的 r0c3（203，第二名 171）被排到第一；Mario 验证轮 3 份全过门禁时，质量分 125 / 99 / 94 选出 r0c2。
 4. **失败输出回灌成修复轮，且只喂「哪几条没过」** —— 修复轮开新请求、不喂之前的对话，避免它在判据正则上打转。
-   实测（v5 口径）：通过数 Qwen4 从首轮 2/4 提到 **6/10**、FN 从 1/4 提到 **3/6**；
-   其中修复轮本身 FN 2/2 过、Qwen4 1/2 过（r1f2 是同一个 bug 没修好）。喂给模型的失败摘要从 868 字符压到 417（**−52%**）。
+   实测（v5 口径）：通过数 Qwen4 从第 1 轮 2/4 提到 **6/10**、FN 从 1/4 提到 **3/6**；
+   其中修复轮本身 FN 2/2 过、Qwen4 1/2 过（r1f2 是同一个 bug 没修好）。
+   FN 那轮修复轮出了 1 份通过就停了第 2 轮采样，Qwen4 两份修复都没过才继续采第 2 轮 4 份。
+   喂给模型的失败摘要从 868 字符压到 417（**−52%**）。
 5. **长轮次可中断、可续、可重判** —— 落盘 + `--resume` + `--rejudge` + token / 墙钟预算 + 早停，都是真机翻车逼出来的（见下表）。
    实测：FN 那轮单份 20~40 分钟、整轮超过 1 小时，靠落盘 + `--resume` 才没白烧；
    0.7.2 验证轮早停省下一份（**≈ 44k token**）；`--rejudge` 重判年报 10 份**零生成请求**。
@@ -173,7 +180,7 @@ driver 对接的是 Basalt 的 OpenAI 兼容接口：`POST /v1/chat/completions`
 | 落盘 + `--resume` | FN 单份 20~40 分钟，旧版等 4 路全回来才写文件，被 90 分钟上限杀掉后一行不剩 |
 | 心跳 + ETA | 同一轮 20~40 分钟没有任何输出，只能去翻引擎日志 |
 | `--concurrency` | 引擎 `max-running: 2` 而 `--n 4`，4 路全发过去在服务端排队 |
-| `--max-total-tokens` / `--time-budget` | 10 次生成烧掉几十万 token，优胜候选只用 17k / 27k（总 token 两处记录对不上，见第 4 条） |
+| `--max-total-tokens` / `--time-budget` | Qwen4 effort=max 那一轮 10 次生成烧掉 628,359 token，而分数最高的两份候选只用了 17k / 27k |
 | `--rejudge` | 判分逻辑修好之后，10 个已生成候选全部要重判 |
 | `pass_regex` / `fail_regex` | 门禁输出不是 pytest 风格，只能靠正则里数 passed/failed 猜 |
 | `--early-stop` | 4 份里 3 份首轮就过，driver 仍把第 4 份采完（烧 58,075 token 后挂在静态清单上） |

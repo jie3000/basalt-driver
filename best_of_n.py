@@ -192,8 +192,9 @@ class Candidate:
 class Budget:
     """token 与墙钟双护栏：超了就不再**发起**新请求，已经在跑的让它跑完。
 
-    实测依据：Qwen4 那轮 Mario 共 10 次生成烧掉 628,359 completion token，
-    而真正采用的优胜候选只用 17k/27k —— 没有护栏时，采样是纯烧钱。
+    实测依据：Qwen4 那轮 Mario（effort=max 那一轮，runs/mario-driver2）共 10 次生成烧掉
+    628,359 completion token，而真正采用的优胜候选只用 17k/27k —— 没有护栏时，采样是纯烧钱。
+    （别和 QWEN4-DRIVER2.md 那轮的 480,895 混：那是 effort=high 那一轮，runs/mario-qwen4-driver2。）
     """
 
     def __init__(self, max_tokens: int = 0, time_limit: float = 0.0) -> None:
