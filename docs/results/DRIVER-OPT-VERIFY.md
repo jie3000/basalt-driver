@@ -46,11 +46,17 @@ r0c3   -0.001     99     FAIL    19205      80%
 
 - 丰富度 99–186，中位 ~106，**明显高于 FN 历史 driver 轮（中位 92，最大 92）**；
   最好那份（186）接近历史「画面更好」的直出版（196）。
-- 4 份全挂门禁——**但挂的是判据盲区**：机制判据报「levels found: 0」，
-  静态查 r0c0 明确有多个关卡（`LEVEL_NAMES = ['第 1 关…', '第 2 关…']`、
-  `createLevel(index)`、关卡过场计时器）。静态判据的数组名正则不认 `LEVEL_NAMES`，
-  回退模式也没匹配 `Level = 0`（大写 L）=> 假失败。没改判据（改判据要全批次重判），
-  只记录盲区。这轮的门禁结果**不能**当作「新 driver 更差」的证据。
+- 4 份全挂门禁——**当时归因为判据盲区，2026-12-12 补验证后结论要修正**：
+  静态盲区属实且已修（关卡数组名清单太窄，见第七节），修完 4 份静态都是 10/10；
+  但**完整门禁仍然挂**，挂在机制判据那一步，逐份归因不同：
+  - r0c0：三条用例全挂且各带 4 个 page error，状态一直卡在 `title` → **疑似产物真缺陷**（待抓报错原文）
+  - r0c1：探针报 `no enemy list found` / `no coin list found (counter only)` / `no goal found`，
+    但游戏确实在跑（`survive` 通过、state `playing`）→ **疑似探针发现逻辑的盲区**
+  - r0c2：`mech.json` 里是 `"aborted": "instrumentation"`，用例根本没跑 → **插桩失败**，不是产物问题
+  - r0c3：踩踏、金币都过；终点判 FAIL，但明细里状态已经 `playing → levelClear`、`level 0 → 1`
+    → **疑似终点判据只认分数变化**（这题没要求过关加分）
+  所以「这轮门禁结果不能当作新 driver 更差的证据」这句仍然成立，但理由从「全是盲区」
+  改成「静态盲区已修；机制判据这一层还有 3 类问题没归因完，另外 r0c0 疑似产物真缺陷」。
 - 质量分排序按设计工作：门禁全挂（分数同为 -0.001）时，质量分最高的 r0c0 排第一。
 
 ## 四、验证中抓到的两个问题（已修）
@@ -75,6 +81,87 @@ r0c3   -0.001     99     FAIL    19205      80%
 
 ## 六、未验证
 
-- 「温度不传」对年报类任务的影响（只验了 Mario）。
+- 「温度不传」对年报类任务的影响（只验了 Mario）—— 2026-12-12 用户选择留到下次，仍未验。
 - effort 档位与丰富度的因果（样本小、方差大，本轮不能下结论）。
-- 修复轮（`failure_brief` 裁剪）本轮 `--repair-top 0` 未触发，未真实验证。
+- 修复轮（`failure_brief` 裁剪）本轮 `--repair-top 0` 未触发，未真实验证；
+  0.7.3 那轮 3 份全过门禁、同样没有失败候选可修，**仍未触发**（用户选择留到下次）。
+- 0.7.3 只在 Qwen4 + Mario 上验过一轮；年报与 FN 都没在 0.7.3 上跑。
+- FN 验证轮 4 份的机制判据失败只做了初步归因（见第三节与第七节）：r0c0 的 page error 原文没抓，
+  r0c1 / r0c3 是不是探针盲区没改判据去证实，r0c2 的插桩失败也没查为什么。
+- README 第 11 节相关系数表的 **Mario 那列没能复现**（见 7.4）。
+
+## 七、2026-12-12 补验证（Basalt 0.7.3）
+
+### 7.1 more-samplers 反馈：属实，与升级无关
+
+工作副本 `E:\basalt\basalt-driver\examples\basalt_config.json` 里 `server.more-samplers` 写的是布尔 `true`。
+`--more-samplers` 是**带值选项**（合法值 `on` / `off`），所以 0.7.2 与 0.7.3 都在解析配置阶段就拒绝启动，
+报错原文两版逐字相同、退出码都是 2：
+
+```
+[server] error: --config: server.more-samplers: expected a string or number, not True
+```
+
+（`serve/config.py` 对非开关选项显式拒绝 bool。）改成 `"on"` 后正常启动，而且 flag 真的生效：
+带 `typical` / `dynatemp_range` 的请求返回 200；把配置改成 `"off"` 重启后，同一个请求变成
+400 `typical: start the server with --more-samplers on`，不带这些键的请求照常 200。
+
+**对 driver 的影响**：`best_of_n.py` 不发 `dynatemp / typical / top_a / xtc / tfs / smoothing_factor`
+里任何一个键（已 grep 确认），所以这个开关只决定**引擎能不能起来**，不影响 driver 的采样行为。
+仓库的 `examples/basalt_config.json` 没有这个键、不受影响；出问题的是工作副本，已改成 `"on"`，
+它那份 README 里「`more-samplers: true`」的说明也一并改了。
+
+### 7.2 0.7.3 上的 driver 验证轮（Qwen4-35B-A3B）
+
+参数与第一节那轮完全一致（n=4 / rounds=1 / repair-top=0 / effort=high / max-tokens=128000 /
+concurrency=2 / early-stop=2 / repair-always / 温度不传 / quality-cmd=丰富度外挂），只把引擎换成 0.7.3：
+
+```
+候选     分数      质量分   结果    产出tok    思考占比
+r0c2   1001.000   125     PASS    13821      84%
+r0c0   1001.000    99     PASS     7857      69%
+r0c1   1001.000    94     PASS    13096      80%
+```
+
+3 份全过门禁，早停在 r0c1 后 r0c3 未生成。**质量分与产出 token 和 0.7.2 那轮逐项相同**
+（125/99/94、13821/7857/13096）—— 同 seed 同参数下 0.7.3 的采样结果与 0.7.2 一致，
+driver 的采样 → 门禁 → 质量分 → 排序 → 早停 → 报告全链路正常。
+`--repair-always` 这轮没有失败候选可修，所以修复轮仍未被真机触发。
+
+### 7.3 判据补盲区 + 全量静态复判
+
+`check_mario_html.py` 的 `levels_count()` 原来只认 `levels/LEVELS/LEVEL_DEFS/LEVEL_LIST/WORLDS/STAGES/MAPS`，
+关卡集合叫 `LEVEL_NAMES` / `LEVEL_SPECS` / `LEVEL_INFO` / `LEVEL_BUILDERS` 的一律数成 0 关。
+现在改成一份受控的「关卡集合名词」清单（defs/built/list/names/titles/data/specs/info/configs/
+layouts/maps/tables/builders/entries，复合名忽略大小写；故意不收 rows/tiles/blocks/platforms，
+那是当前关卡的图块数组），并堵了一个**假通过**口子：原来 `.length` 与自增兜底会无条件把关卡数抬到 3，
+现在只要数到了数组字面量就不再兜底（2 关不能被抬成 3）。
+
+旧判据 vs 新判据对 **72 个产物**做全量静态复判（`E:\basalt\deploy\_scratch\sweep_levels_result.json`），
+**8 个产物结论变化，没有一个被判得更差**：
+
+| 产物 | levels | 静态通过 |
+|---|---|---|
+| mario-fn-verify r0c0–r0c3 | 0 → 3 | 9/10 → 10/10 |
+| fixed-games deepseek mario | 0 → 3 | 9/10 → 10/10 |
+| mario-compare deepseek max128k | 0 → 3 | 9/10 → 10/10 |
+| inkling2 1m-spec0（2026-11-25） | 0 → 3 | 8/10 → 9/10 |
+| mario-fn-driver2 r0c0 | 0 → 2 | 9/10 不变（**仍是假失败**，见下） |
+
+其中 mario-fn-driver2 r0c0 要单独说：它被新判据数成 2 关，但读代码是 **3 关** ——
+`buildLevel(n)` 按 n=0/1/2 分三种宽度、关卡名 `["Green Hills", "Crystal Caves", "Sky Castle"]` 三个、
+推进条件是 `if(levelIndex < 2) loadLevel(levelIndex + 1)`（可以推进到 index 2）。
+所以「`< N` 型计数器数成 N 关」是 off-by-one，再加上关卡名数组用了通用名 `names`（不在受控清单里），
+**这一份这一轮没修好，仍是假失败**，下一轮要修。
+
+对静态结论变了的 7 个产物重跑完整门禁（在临时目录里跑，没覆盖原目录的旧结果）：
+**deepseek 两份现在完整通过**；inkling2 那份仍挂在第 7 条（真缺生命/结束/重开，不是盲区）；
+FN 4 份静态过了但机制判据仍挂，逐份归因见第三节。
+
+### 7.4 Mario 那列相关系数没能复现
+
+年报那列用 `runs/sales-qwen4/rejudge.json` 逐条复算完全吻合（+0.989 / +0.110 / +0.735 / +0.017 / −0.077）。
+Mario 那列（README 第 11 节）**没能复现**：只有「产出量~产物大小 +1.000」对得上；
+按首轮产物 +「静态通过数 + 机制通过数」算，产出量~效果是 **−0.692**（表里写 +0.664，符号相反）。
+其它口径与细节见 README 第 11 节新增的复算说明。**别单独拿 Mario 那半边当「产出量能预测效果」的依据**；
+产出量在排序里仍然只做破平手，不受这一条影响。
